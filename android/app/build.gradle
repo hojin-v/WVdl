@@ -1,0 +1,55 @@
+plugins {
+    id "com.android.application" version "9.2.0"
+}
+
+def releaseKeystorePath = System.getenv("WVDL_KEYSTORE_PATH")
+def hasReleaseKeystore = releaseKeystorePath != null && !releaseKeystorePath.trim().isEmpty() && file(releaseKeystorePath).exists()
+
+android {
+    namespace "com.rabbyt.browser"
+    compileSdk = 36
+
+    defaultConfig {
+        applicationId = "com.rabbyt.browser"
+        minSdk = 30
+        targetSdk = 36
+        versionCode = 1
+        versionName = "0.1.0"
+        ndk {
+            abiFilters "arm64-v8a"
+        }
+    }
+
+    signingConfigs {
+        if (hasReleaseKeystore) {
+            release {
+                storeFile file(releaseKeystorePath)
+                storePassword System.getenv("WVDL_KEYSTORE_PASSWORD")
+                keyAlias System.getenv("WVDL_KEY_ALIAS")
+                keyPassword System.getenv("WVDL_KEY_PASSWORD")
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            shrinkResources false
+            signingConfig hasReleaseKeystore ? signingConfigs.release : signingConfigs.debug
+        }
+    }
+
+    buildFeatures {
+        buildConfig = true
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    implementation "androidx.webkit:webkit:1.12.1"
+    implementation "com.mrljdx:ffmpeg-kit-full:6.1.4"
+}

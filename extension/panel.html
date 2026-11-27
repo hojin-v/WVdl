@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RabbYT Browser</title>
+  <link rel="stylesheet" href="panel.css">
+  <script type="module" src="panel.js"></script>
+</head>
+<body>
+  <main>
+    <h1>RabbYT Browser</h1>
+    <p id="tab" class="muted"></p>
+    <div class="controls">
+      <button id="start" type="button" disabled>감지 시작</button>
+      <button id="scan" type="button" hidden>다시 찾기</button>
+      <button id="stop" type="button" hidden>감지 종료</button>
+    </div>
+    <p id="message" role="status" class="muted">현재 탭에서 감지를 시작하세요.</p>
+    <ul id="results" aria-label="감지한 미디어"></ul>
+  </main>
+</body>
+</html>

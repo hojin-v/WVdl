@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "RabbYT Browser",
+  "description": "현재 탭의 재생 요청에서 영상 파일과 스트리밍 주소를 찾아 저장합니다.",
+  "version": "0.1.0",
+  "minimum_chrome_version": "116",
+  "permissions": ["sidePanel", "storage", "tabs", "scripting", "webRequest", "cookies", "nativeMessaging"],
+  "optional_host_permissions": ["http://*/*", "https://*/*"],
+  "action": { "default_title": "RabbYT Browser" },
+  "background": { "service_worker": "background.js", "type": "module" },
+  "side_panel": { "default_path": "panel.html" }
+}
