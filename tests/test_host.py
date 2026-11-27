@@ -1,3 +1,4 @@
+import base64
 from functools import partial
 from http.cookiejar import CookieJar
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -8,9 +9,9 @@ import subprocess
 import tempfile
 import threading
 import unittest
-from urllib.request import Request
+from urllib.request import Request, urlopen
 
-from browser_host import download, http_url, load_cookies, read_message, request_headers, send_message
+from browser_host import MediaRelay, download, http_url, load_cookies, read_message, request_headers, send_message
 
 
 class HostTest(unittest.TestCase):
@@ -42,6 +43,38 @@ class HostTest(unittest.TestCase):
             other = Request(address)
             jar.add_cookie_header(other)
             self.assertIsNone(other.get_header("Cookie"))
+
+    def test_relay_serves_captured_playlist_and_key(self):
+        raw_key = b"0123456789abcdef"
+        key_b64 = base64.b64encode(raw_key).decode("ascii")
+        m3u8 = (
+            "#EXTM3U\n"
+            "#EXT-X-VERSION:3\n"
+            '#EXT-X-KEY:METHOD=AES-128,URI="/v/key?token=fresh",IV=0x00112233445566778899aabbccddeeff\n'
+            "#EXTINF:2.0,\n"
+            "https://cdn.example.test/seg0.jpg\n"
+        )
+        msg = {
+            "url": "https://cdn.example.test/v/c.html",
+            "kind": "HLS",
+            "referrer": "https://player.example.test/embed",
+            "captured_playlists": {
+                "https://cdn.example.test/v/c.html": {
+                    "body": m3u8,
+                    "content_type": "application/vnd.apple.mpegurl",
+                    "kind": "HLS",
+                }
+            },
+            "captured_keys": {
+                "by_iv": {"00112233445566778899aabbccddeeff": key_b64},
+            },
+        }
+        target = http_url(msg["url"])
+        with MediaRelay(msg, target) as relay:
+            rewritten = urlopen(relay.local_url(msg["url"]), timeout=5).read().decode("utf-8")
+            self.assertIn("/__key__/k1", rewritten)
+            key_url = rewritten.split('URI="', 1)[1].split('"', 1)[0]
+            self.assertEqual(raw_key, urlopen(key_url, timeout=5).read())
 
 
 class FixtureServer(SimpleHTTPRequestHandler):

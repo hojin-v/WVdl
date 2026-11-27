@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mediaUrl, mediaType, mergeCandidate } from "../extension/media.mjs";
+import {
+  applyVideoMetaToCatalog,
+  isLikelyAdItem,
+  mediaType,
+  mediaUrl,
+  mergeCandidate,
+  parseMasterVariants,
+  parseMediaDuration,
+  upsertPlaylistItem,
+} from "../extension/media.mjs";
 
 test("classify media by extension or response content type", () => {
   assert.equal(mediaType(mediaUrl("https://cdn.example/live?token=abc"), "application/vnd.apple.mpegurl"), "HLS");
@@ -27,4 +36,48 @@ test("replace a declared source with the observed response and keep sources boun
   assert.equal(mergeCandidate(observed, first)[0].observed, true);
   assert.equal(mergeCandidate(observed, { url, type: "HLS", observed: true, failure: 0 })[0].failure, 0);
   assert.equal(mergeCandidate(observed, { url: `${url}/next` }, 1).length, 1);
+});
+
+test("parse HLS master variants sorted highest-first and merge child variant duration", () => {
+  const masterUrl = "https://cdn.example/vid/playlist.m3u8";
+  const masterBody = [
+    "#EXTM3U",
+    "#EXT-X-STREAM-INF:BANDWIDTH=1500000,AVERAGE-BANDWIDTH=800000,RESOLUTION=640x360",
+    "360p/video.m3u8",
+    "#EXT-X-STREAM-INF:BANDWIDTH=4500000,AVERAGE-BANDWIDTH=2100000,RESOLUTION=1280x720",
+    "720p/video.m3u8",
+  ].join("\n");
+  const childBody = "#EXTM3U\n#EXTINF:4.0,\nseg0.jpeg\n#EXTINF:6.5,\nseg1.jpeg\n";
+
+  const variants = parseMasterVariants(masterUrl, masterBody, "https://site.example/watch");
+  assert.equal(variants.length, 2);
+  assert.equal(variants[0].height, 720);
+  assert.equal(variants[0].url, "https://cdn.example/vid/720p/video.m3u8");
+  assert.equal(variants[1].height, 360);
+  assert.equal(parseMediaDuration(childBody), 10.5);
+
+  let seq = 1;
+  const nextId = () => `m${seq++}`;
+  let state = upsertPlaylistItem([], { url: masterUrl, kind: "HLS", referrer: "https://site.example/watch", body: masterBody, nextId });
+  state = upsertPlaylistItem(state.items, { url: "https://cdn.example/vid/360p/video.m3u8", kind: "HLS", referrer: "https://site.example/watch", body: childBody, nextId });
+  assert.equal(state.items.length, 1);
+  assert.equal(state.items[0].durationSec, 10.5);
+  assert.equal(state.items[0].qualities[0].durationSec, 10.5);
+});
+
+test("enrich single-variant HLS with video metadata and identify ad MP4 chunks", () => {
+  const items = [{
+    id: "m1",
+    url: "https://cdn.example/v/c.html",
+    type: "HLS",
+    referrer: "https://player.example/embed",
+    durationSec: 120,
+    videoWidth: 0,
+    videoHeight: 0,
+    qualities: [],
+  }];
+  applyVideoMetaToCatalog(items, { frameUrl: "https://player.example/embed", width: 1920, height: 1080, duration: 120, src: "blob:https://player.example/1" });
+  assert.equal(items[0].videoHeight, 1080);
+  assert.equal(isLikelyAdItem({ url: "https://ad.example/1949_AbCdEf_1795781862.mp4", type: "MP4" }), true);
+  assert.equal(isLikelyAdItem(items[0]), false);
 });

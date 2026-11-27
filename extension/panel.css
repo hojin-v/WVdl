@@ -1,27 +1,96 @@
 :root {
-  color-scheme: light dark;
-  font: 14px/1.55 system-ui, sans-serif;
-  --accent: #bc2946;
-  --border: color-mix(in srgb, CanvasText 18%, Canvas);
-  --muted: color-mix(in srgb, CanvasText 74%, Canvas);
+  color-scheme: dark;
+  font: 13.5px/1.5 system-ui, -apple-system, sans-serif;
+  --bg: #121316;
+  --surface: #1b1e24;
+  --surface-2: #242933;
+  --border: #303744;
+  --text: #f1f5f9;
+  --muted: #94a3b8;
+  --accent: #10b981;
+  --accent-text: #06130e;
+  --danger: #e11d48;
 }
-body { margin: 0; background: Canvas; color: CanvasText; }
-main { padding: 18px; }
-h1 { font-size: 1.35rem; margin: 0; }
-p { margin: 8px 0 15px; overflow-wrap: anywhere; }
-.muted { color: var(--muted); }
-.controls { display: flex; gap: 8px; flex-wrap: wrap; }
+
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); }
+main { padding: 14px; }
+
+.head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+.brand { display: flex; align-items: center; gap: 8px; }
+.brand img { border-radius: 6px; }
+h1 { font-size: 1.15rem; margin: 0; letter-spacing: -0.01em; }
+
+.guard {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 0.82rem; color: var(--muted); cursor: pointer;
+  background: var(--surface); border: 1px solid var(--border);
+  padding: 4px 9px; border-radius: 999px; user-select: none;
+}
+.guard input { accent-color: var(--accent); margin: 0; }
+
+.tab-title {
+  margin: 8px 0 12px; font-size: 0.84rem; color: var(--muted);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+
+.controls { display: flex; gap: 8px; }
 button {
-  font: inherit; border-radius: 7px; border: 1px solid var(--border);
-  padding: 7px 10px; background: Canvas; color: CanvasText; cursor: pointer;
+  font: inherit; font-weight: 600; border-radius: 9px;
+  border: 1px solid var(--border); padding: 9px 12px;
+  background: var(--surface-2); color: var(--text); cursor: pointer;
 }
-button:disabled { cursor: default; opacity: .55; }
-#start, li button { background: var(--accent); color: white; border-color: transparent; }
-ul { padding: 0; margin: 12px 0; display: grid; gap: 8px; }
-li {
-  list-style: none; border: 1px solid var(--border); border-radius: 8px;
-  padding: 9px 10px; display: flex; align-items: center; gap: 8px; justify-content: space-between;
+button:hover:not(:disabled) { filter: brightness(1.08); }
+button:disabled { cursor: default; opacity: 0.5; }
+#pick { flex: 1; }
+#pick.ready { background: var(--accent); color: var(--accent-text); border-color: transparent; }
+#pick.active { background: var(--danger); color: #fff; border-color: transparent; }
+
+.status {
+  margin: 10px 0 12px; padding: 8px 10px; border-radius: 8px;
+  background: var(--surface); color: #cbd5e1; font-size: 0.84rem;
+  overflow-wrap: anywhere;
 }
-li div { min-width: 0; overflow-wrap: anywhere; }
-li span { display: block; color: var(--muted); font-size: .86rem; }
-li button { flex-shrink: 0; }
+
+#results { display: grid; gap: 10px; }
+
+.card {
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 10px; padding: 10px 11px;
+}
+.card.selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px rgba(16, 185, 129, 0.35);
+}
+.card.ad { opacity: 0.65; }
+
+.card-head {
+  display: flex; align-items: flex-start; justify-content: space-between;
+  gap: 8px; cursor: pointer;
+}
+.card-title { font-weight: 700; font-size: 0.92rem; overflow-wrap: anywhere; }
+.card-meta { color: var(--muted); font-size: 0.8rem; margin-top: 2px; overflow-wrap: anywhere; }
+.pill {
+  flex-shrink: 0; font-size: 0.76rem; font-weight: 700;
+  padding: 3px 8px; border-radius: 999px;
+  background: rgba(16, 185, 129, 0.16); color: #34d399;
+}
+
+.qualities {
+  margin-top: 10px; padding-top: 9px; border-top: 1px solid var(--border);
+  display: grid; gap: 6px;
+}
+.q-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  background: var(--surface-2); border-radius: 8px; padding: 7px 9px;
+}
+.q-info { min-width: 0; }
+.q-title { font-weight: 600; font-size: 0.86rem; }
+.q-title.best { color: #34d399; }
+.q-sub { color: var(--muted); font-size: 0.78rem; }
+.q-save {
+  flex-shrink: 0; padding: 6px 12px; font-size: 0.82rem;
+  background: var(--accent); color: var(--accent-text); border-color: transparent;
+}

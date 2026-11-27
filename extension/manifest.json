@@ -1,12 +1,56 @@
 {
   "manifest_version": 3,
-  "name": "RabbYT Browser",
-  "description": "현재 탭의 재생 요청에서 영상 파일과 스트리밍 주소를 찾아 저장합니다.",
-  "version": "0.1.0",
+  "name": "WVdl",
+  "description": "웹페이지 내 영상을 화면에서 선택해 원하는 화질로 저장합니다.",
+  "version": "0.2.0",
   "minimum_chrome_version": "116",
-  "permissions": ["sidePanel", "storage", "tabs", "scripting", "webRequest", "cookies", "nativeMessaging"],
-  "optional_host_permissions": ["http://*/*", "https://*/*"],
-  "action": { "default_title": "RabbYT Browser" },
-  "background": { "service_worker": "background.js", "type": "module" },
-  "side_panel": { "default_path": "panel.html" }
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "permissions": [
+    "sidePanel",
+    "storage",
+    "tabs",
+    "scripting",
+    "webRequest",
+    "cookies",
+    "nativeMessaging"
+  ],
+  "host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
+  "action": {
+    "default_title": "WVdl",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "side_panel": {
+    "default_path": "panel.html"
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["capture-main.js"],
+      "run_at": "document_start",
+      "all_frames": true,
+      "world": "MAIN"
+    },
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["capture-bridge.js"],
+      "run_at": "document_start",
+      "all_frames": true,
+      "world": "ISOLATED"
+    }
+  ]
 }

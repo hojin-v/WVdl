@@ -1,6 +1,14 @@
-"""Local Chromium native-messaging host. It saves only the selected media URL."""
+"""Local Chromium native-messaging host for WVdl.
+
+Runs a local HTTP relay with captured playlist/key injection, parallel HLS
+segment prefetching, and FFmpeg/FFprobe muxing & verification using only the
+Python standard library.
+"""
 import argparse
-import importlib.util
+import base64
+from concurrent.futures import ThreadPoolExecutor
+from http.cookiejar import Cookie, CookieJar, DefaultCookiePolicy
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -11,19 +19,34 @@ import struct
 import subprocess
 import sys
 import tempfile
-from http.cookiejar import Cookie, DefaultCookiePolicy
-from urllib.parse import urlsplit
+import threading
+import time
+from urllib.error import HTTPError, URLError
+from urllib.parse import urljoin, urlsplit
+from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, Request, build_opener
 from uuid import uuid4
 
-HOST = "com.rabbyt.browser"
-MAX_MESSAGE = 256 * 1024
+HOST = "com.wvdl.host"
+MAX_MESSAGE = 8 * 1024 * 1024
+MAX_PLAYLIST_BYTES = 4_000_000
+MAX_PREFETCH_BYTES = 16 * 1024 * 1024
+PREFETCH_THREADS = 10
+PREFETCH_AHEAD = 12
+MAX_ATTEMPTS = 3
 EXTENSION_ID = re.compile(r"[a-p]{32}\Z")
 BROWSER_FOLDERS = {
-    "chrome": ("google-chrome", "Google/Chrome"),
-    "chrome-for-testing": ("google-chrome-for-testing", "Google/ChromeForTesting"),
-    "chromium": ("chromium", "Chromium"),
-    "edge": ("microsoft-edge", "Microsoft Edge"),
+    "chrome": ("google-chrome", "Google/Chrome", r"Software\Google\Chrome\NativeMessagingHosts"),
+    "chrome-for-testing": ("chrome-for-testing", "Google/ChromeForTesting", r"Software\Google\Chrome\NativeMessagingHosts"),
+    "chromium": ("chromium", "Chromium", r"Software\Chromium\NativeMessagingHosts"),
+    "edge": ("microsoft-edge", "Microsoft Edge", r"Software\Microsoft\Edge\NativeMessagingHosts"),
 }
+
+HLS_URI_RE = re.compile(r'(\b(?:[A-Z0-9-]*URI)=")([^"]+)(")')
+HLS_IV_RE = re.compile(r"\bIV=([^,\s]+)", re.IGNORECASE)
+HLS_BW_RE = re.compile(r"\bBANDWIDTH=(\d+)", re.IGNORECASE)
+DASH_URI_RE = re.compile(
+    r'(<BaseURL(?:\s[^>]*)?>)([^<]+)(</BaseURL>)|(\b(?:media|initialization|sourceURL|href)=["\'])([^"\']+)(["\'])'
+)
 
 
 def read_message(stream):
@@ -100,86 +123,597 @@ def request_headers(message, target):
     return headers
 
 
-class QuietLogger:
-    def debug(self, message):
-        pass
+def _normalize_iv(raw):
+    if not raw:
+        return ""
+    cleaned = str(raw).strip().lower()
+    if cleaned.startswith("0x"):
+        cleaned = cleaned[2:]
+    if not cleaned or len(cleaned) > 32 or not re.fullmatch(r"[0-9a-f]+", cleaned):
+        return ""
+    return cleaned.zfill(32)
 
-    info = debug
-    warning = debug
-    error = debug
+
+def _origin_and_path(url_str):
+    try:
+        u = http_url(url_str)
+    except ValueError:
+        return ""
+    return f"{u.scheme.lower()}://{u.netloc.lower()}{u.path or '/'}"
 
 
-def media_error(error):
-    detail = str(error).lower()
-    if any(term in detail for term in ("drm", "protected content", "sample-aes")):
+def _classify(url_str, content_type=""):
+    path = urlsplit(url_str).path.lower()
+    ext = path.rsplit(".", 1)[-1] if "." in path else ""
+    mime = (content_type or "").split(";", 1)[0].strip().lower()
+    if mime in ("text/html", "application/xhtml+xml") or mime.startswith("image/"):
+        return ""
+    if ext in ("m3u8", "m3u") or mime.endswith("mpegurl"):
+        return "HLS"
+    if ext == "mpd" or mime == "application/dash+xml":
+        return "DASH"
+    return ""
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class MediaRelay:
+    def __init__(self, message, target):
+        self.message = message
+        self.target = target
+        self.secret = uuid4().hex
+        self.selected_variant = str(message.get("selected_variant") or "")
+        self.jar = CookieJar()
+        load_cookies(self.jar, target, message.get("cookies"))
+        self.opener = build_opener(_NoRedirect(), HTTPCookieProcessor(self.jar))
+
+        self.captured_playlists = {}
+        raw_playlists = message.get("captured_playlists")
+        if isinstance(raw_playlists, dict):
+            for k, v in raw_playlists.items():
+                if isinstance(k, str) and isinstance(v, dict) and isinstance(v.get("body"), str):
+                    if len(v["body"]) <= MAX_PLAYLIST_BYTES:
+                        self.captured_playlists[k] = v
+
+        self.keys_by_uri = {}
+        self.keys_by_iv = {}
+        self.keys_by_path = {}
+        self.fallback_key = None
+        raw_keys = message.get("captured_keys")
+        if isinstance(raw_keys, dict):
+            self._decode_key_map(raw_keys.get("by_uri"), self.keys_by_uri)
+            self._decode_key_map(raw_keys.get("by_iv"), self.keys_by_iv, normalize_iv=True)
+            self._decode_key_map(raw_keys.get("by_path"), self.keys_by_path)
+            fb = raw_keys.get("fallback")
+            if isinstance(fb, str) and fb:
+                try:
+                    decoded = base64.b64decode(fb)
+                    if len(decoded) == 16:
+                        self.fallback_key = decoded
+                except ValueError:
+                    pass
+
+        self.inline_keys = {}
+        self._key_seq = 0
+        self._lock = threading.Lock()
+        self.segment_order = []
+        self.segment_index = {}
+        self.prefetch_cache = {}
+        self.prefetcher = ThreadPoolExecutor(max_workers=PREFETCH_THREADS)
+        self.closed = False
+        self.failure = ""
+        self.server = None
+        self.thread = None
+
+    @staticmethod
+    def _decode_key_map(src, dst, normalize_iv=False):
+        if not isinstance(src, dict):
+            return
+        for k, v in src.items():
+            if not isinstance(k, str) or not isinstance(v, str):
+                continue
+            try:
+                raw = base64.b64decode(v)
+            except ValueError:
+                continue
+            if len(raw) == 16:
+                dst[_normalize_iv(k) if normalize_iv else k] = raw
+
+    def __enter__(self):
+        relay = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                relay._handle(self, "GET")
+
+            def do_HEAD(self):
+                relay._handle(self, "HEAD")
+
+            def log_message(self, format, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_exc):
+        self.closed = True
+        with self._lock:
+            for fut in self.prefetch_cache.values():
+                fut.cancel()
+            self.prefetch_cache.clear()
+        self.prefetcher.shutdown(wait=False, cancel_futures=True)
+        if self.server:
+            self.server.shutdown()
+            self.server.server_close()
+        if self.thread:
+            self.thread.join(timeout=3)
+
+    def local_url(self, target_url):
+        u = http_url(target_url)
+        origin = f"{u.scheme}://{u.netloc}"
+        enc = base64.urlsafe_b64encode(origin.encode("utf-8")).decode("ascii").rstrip("=")
+        path = u.path or "/"
+        query = f"?{u.query}" if u.query else ""
+        return f"http://127.0.0.1:{self.server.server_port}/{self.secret}/{enc}{path}{query}"
+
+    def _local_key_url(self, key_bytes):
+        with self._lock:
+            self._key_seq += 1
+            kid = f"k{self._key_seq}"
+            self.inline_keys[kid] = key_bytes
+        return f"http://127.0.0.1:{self.server.server_port}/{self.secret}/__key__/{kid}"
+
+    def _find_key(self, key_url, iv_raw):
+        if key_url and key_url in self.keys_by_uri:
+            return self.keys_by_uri[key_url]
+        iv = _normalize_iv(iv_raw)
+        if iv and iv in self.keys_by_iv:
+            return self.keys_by_iv[iv]
+        if key_url:
+            op = _origin_and_path(key_url)
+            if op in self.keys_by_path:
+                return self.keys_by_path[op]
+        return self.fallback_key
+
+    def _upstream_url(self, raw_path):
+        parts = raw_path.split("/", 3)
+        if len(parts) != 4 or parts[1] != self.secret:
+            return None
+        enc = parts[2] + "=" * (-len(parts[2]) % 4)
+        try:
+            origin = base64.urlsafe_b64decode(enc.encode("ascii")).decode("utf-8")
+            return http_url(f"{origin}/{parts[3]}").geturl()
+        except (ValueError, UnicodeDecodeError):
+            return None
+
+    def _build_headers(self, upstream_url, range_hdr=""):
+        u = http_url(upstream_url)
+        hdrs = request_headers(self.message, u)
+        hdrs["Accept-Encoding"] = "identity"
+        ref = hdrs.get("Referer")
+        if ref:
+            ru = urlsplit(ref)
+            if ru.netloc.lower() != u.netloc.lower():
+                hdrs["Origin"] = f"{ru.scheme}://{ru.netloc}"
+        if range_hdr and re.fullmatch(r"bytes=[0-9]+-[0-9]*", range_hdr):
+            if not _classify(upstream_url):
+                hdrs["Range"] = range_hdr
+        return hdrs
+
+    def _schedule_prefetch(self, from_idx):
+        if self.closed or not self.segment_order:
+            return
+        with self._lock:
+            stale = [u for u in list(self.prefetch_cache) if self.segment_index.get(u, from_idx) < from_idx - 1]
+            for u in stale:
+                fut = self.prefetch_cache.pop(u, None)
+                if fut:
+                    fut.cancel()
+            end = min(len(self.segment_order), from_idx + PREFETCH_AHEAD)
+            for i in range(max(0, from_idx), end):
+                seg = self.segment_order[i]
+                if seg not in self.prefetch_cache and not self.closed:
+                    self.prefetch_cache[seg] = self.prefetcher.submit(self._fetch_buffered, seg)
+
+    def _fetch_buffered(self, upstream_url):
+        for attempt in range(MAX_ATTEMPTS):
+            if self.closed:
+                return None
+            if attempt > 0:
+                time.sleep(0.35 if attempt == 1 else 0.9)
+            req = Request(upstream_url, headers=self._build_headers(upstream_url), method="GET")
+            try:
+                with self.opener.open(req, timeout=25) as resp:
+                    code = resp.status
+                    if 300 <= code < 400 and resp.headers.get("Location"):
+                        return {"redirect": urljoin(upstream_url, resp.headers["Location"])}
+                    expected = resp.headers.get("Content-Length")
+                    expected_len = int(expected) if expected and expected.isdigit() else -1
+                    if expected_len > MAX_PREFETCH_BYTES:
+                        return None
+                    chunks = []
+                    total = 0
+                    while not self.closed:
+                        buf = resp.read(65536)
+                        if not buf:
+                            break
+                        total += len(buf)
+                        if total > MAX_PREFETCH_BYTES:
+                            return None
+                        chunks.append(buf)
+                    if expected_len >= 0 and total != expected_len:
+                        continue
+                    return {
+                        "code": code,
+                        "content_type": resp.headers.get("Content-Type", "application/octet-stream"),
+                        "body": b"".join(chunks),
+                    }
+            except HTTPError as err:
+                if 300 <= err.code < 400 and err.headers and err.headers.get("Location"):
+                    return {"redirect": urljoin(upstream_url, err.headers["Location"])}
+                if err.code in (429, 500, 502, 503, 504):
+                    continue
+                return {"code": err.code}
+            except (URLError, OSError, TimeoutError):
+                continue
+        return None
+
+    def _set_http_failure(self, code):
+        if code in (401, 403, 451):
+            self.failure = "미디어 서버에서 접근을 거부했습니다. 현재 탭에서 영상이 재생되는지 확인해 주세요."
+        elif code in (404, 410):
+            self.failure = "재생 주소가 만료되었거나 사라졌습니다. 페이지에서 영상을 다시 재생해 주세요."
+        else:
+            self.failure = f"미디어 서버 응답 · HTTP {code}"
+
+    def _send_bytes(self, handler, code, content_type, data, method, extra_headers=None):
+        handler.send_response(code)
+        handler.send_header("Content-Type", content_type or "application/octet-stream")
+        handler.send_header("Content-Length", str(len(data)))
+        if extra_headers:
+            for k, v in extra_headers.items():
+                handler.send_header(k, v)
+        handler.send_header("Connection", "close")
+        handler.end_headers()
+        if method == "GET" and data:
+            handler.wfile.write(data)
+
+    def _handle(self, handler, method):
+        key_prefix = f"/{self.secret}/__key__/"
+        if handler.path.startswith(key_prefix):
+            kid = handler.path[len(key_prefix):]
+            key_bytes = self.inline_keys.get(kid)
+            if not key_bytes:
+                self._send_bytes(handler, 404, "text/plain", b"", method)
+                return
+            self._send_bytes(handler, 200, "application/octet-stream", key_bytes, method)
+            return
+
+        upstream = self._upstream_url(handler.path)
+        if not upstream:
+            self._send_bytes(handler, 404, "text/plain", b"", method)
+            return
+
+        captured = self.captured_playlists.get(upstream)
+        if captured is not None:
+            data = self._rewrite_playlist(captured["body"], upstream, captured.get("kind") or "HLS")
+            if data is None:
+                self._send_bytes(handler, 422, "text/plain", b"", method)
+                return
+            ct = captured.get("content_type") or (
+                "application/dash+xml" if captured.get("kind") == "DASH" else "application/vnd.apple.mpegurl"
+            )
+            self._send_bytes(handler, 200, ct, data, method)
+            return
+
+        range_hdr = (handler.headers.get("Range") or "").strip()
+        if method == "GET" and range_hdr in ("", "bytes=0-"):
+            pos = self.segment_index.get(upstream)
+            if pos is not None:
+                self._schedule_prefetch(pos + 1)
+                with self._lock:
+                    fut = self.prefetch_cache.pop(upstream, None)
+                if fut is not None:
+                    try:
+                        prefetched = fut.result(timeout=30)
+                    except Exception:
+                        prefetched = None
+                    if prefetched:
+                        if "redirect" in prefetched:
+                            try:
+                                loc = self.local_url(prefetched["redirect"])
+                            except ValueError:
+                                self._send_bytes(handler, 502, "text/plain", b"", method)
+                                return
+                            self._send_bytes(handler, 302, "text/plain", b"", method, {"Location": loc})
+                            return
+                        if prefetched.get("code", 0) >= 400:
+                            self._set_http_failure(prefetched["code"])
+                            self._send_bytes(handler, prefetched["code"], "text/plain", b"", method)
+                            return
+                        if "body" in prefetched:
+                            self._send_bytes(handler, prefetched["code"], prefetched["content_type"], prefetched["body"], method)
+                            return
+
+        last_err = None
+        last_code = 0
+        for attempt in range(MAX_ATTEMPTS):
+            if self.closed:
+                return
+            if attempt > 0:
+                time.sleep(0.35 if attempt == 1 else 0.9)
+            req = Request(upstream, headers=self._build_headers(upstream, range_hdr), method=method)
+            try:
+                with self.opener.open(req, timeout=25) as resp:
+                    code = resp.status
+                    if 300 <= code < 400 and resp.headers.get("Location"):
+                        dest = urljoin(upstream, resp.headers["Location"])
+                        self._send_bytes(handler, 302, "text/plain", b"", method, {"Location": self.local_url(dest)})
+                        return
+                    ct = resp.headers.get("Content-Type", "application/octet-stream")
+                    kind = _classify(upstream, ct)
+                    if method == "HEAD":
+                        cl = resp.headers.get("Content-Length")
+                        extra = {"Content-Length": cl} if cl else {}
+                        handler.send_response(code)
+                        handler.send_header("Content-Type", ct)
+                        for k, v in extra.items():
+                            handler.send_header(k, v)
+                        handler.send_header("Connection", "close")
+                        handler.end_headers()
+                        return
+                    if kind in ("HLS", "DASH"):
+                        raw = resp.read(MAX_PLAYLIST_BYTES + 1)
+                        if len(raw) > MAX_PLAYLIST_BYTES:
+                            self.failure = "재생 목록이 처리할 수 있는 크기를 초과했습니다."
+                            self._send_bytes(handler, 422, "text/plain", b"", method)
+                            return
+                        data = self._rewrite_playlist(raw.decode("utf-8", errors="replace"), upstream, kind)
+                        if data is None:
+                            self._send_bytes(handler, 422, "text/plain", b"", method)
+                            return
+                        self._send_bytes(handler, 200, ct, data, method)
+                        return
+                    handler.send_response(code)
+                    handler.send_header("Content-Type", ct)
+                    cl = resp.headers.get("Content-Length")
+                    if cl:
+                        handler.send_header("Content-Length", cl)
+                    cr = resp.headers.get("Content-Range")
+                    if cr:
+                        handler.send_header("Content-Range", cr)
+                    handler.send_header("Connection", "close")
+                    handler.end_headers()
+                    while not self.closed:
+                        chunk = resp.read(131072)
+                        if not chunk:
+                            break
+                        handler.wfile.write(chunk)
+                    return
+            except HTTPError as err:
+                if 300 <= err.code < 400 and err.headers and err.headers.get("Location"):
+                    dest = urljoin(upstream, err.headers["Location"])
+                    try:
+                        loc = self.local_url(dest)
+                    except ValueError:
+                        self._send_bytes(handler, 502, "text/plain", b"", method)
+                        return
+                    self._send_bytes(handler, 302, "text/plain", b"", method, {"Location": loc})
+                    return
+                if err.code in (429, 500, 502, 503, 504) and attempt + 1 < MAX_ATTEMPTS:
+                    last_code = err.code
+                    continue
+                self._set_http_failure(err.code)
+                self._send_bytes(handler, err.code, "text/plain", b"", method)
+                return
+            except (URLError, OSError, TimeoutError) as err:
+                last_err = err
+                continue
+
+        if last_err is not None:
+            self.failure = "미디어 서버에 연결하지 못했습니다. 현재 탭에서 영상이 열리는지 확인해 주세요."
+            self._send_bytes(handler, 502, "text/plain", b"", method)
+        else:
+            self._set_http_failure(last_code or 502)
+            self._send_bytes(handler, last_code or 502, "text/plain", b"", method)
+
+    def _narrow_master(self, lines, upstream):
+        if self.selected_variant:
+            out = []
+            matched = False
+            i = 0
+            while i < len(lines):
+                line = lines[i]
+                if line.startswith("#EXT-X-STREAM-INF:"):
+                    nxt = i + 1
+                    while nxt < len(lines) and not lines[nxt].strip():
+                        nxt += 1
+                    if nxt < len(lines) and not lines[nxt].startswith("#"):
+                        resolved = urljoin(upstream, lines[nxt].strip())
+                        if resolved == self.selected_variant:
+                            out.append(line)
+                            out.append(lines[nxt])
+                            matched = True
+                        i = nxt + 1
+                        continue
+                out.append(line)
+                i += 1
+            if matched:
+                return out
+
+        has_media = any(l.startswith("#EXT-X-MEDIA:") for l in lines)
+        if has_media:
+            return lines
+        headers = []
+        best_inf = None
+        best_uri = None
+        best_bw = -1
+        count = 0
+        i = 0
+        while i < len(lines):
+            line = lines[i]
+            if line.startswith("#EXT-X-STREAM-INF:"):
+                nxt = i + 1
+                while nxt < len(lines) and not lines[nxt].strip():
+                    nxt += 1
+                if nxt < len(lines) and not lines[nxt].startswith("#"):
+                    count += 1
+                    m = HLS_BW_RE.search(line)
+                    bw = int(m.group(1)) if m else 0
+                    if bw >= best_bw:
+                        best_bw = bw
+                        best_inf = line
+                        best_uri = lines[nxt]
+                    i = nxt + 1
+                    continue
+            elif count == 0 and line.strip():
+                headers.append(line)
+            i += 1
+        if count >= 2 and best_inf and best_uri:
+            return [*headers, best_inf, best_uri]
+        return lines
+
+    def _rewrite_hls_key(self, line, upstream):
+        iv_match = HLS_IV_RE.search(line)
+        iv = iv_match.group(1) if iv_match else ""
+
+        def repl(m):
+            raw = m.group(2).strip()
+            resolved = urljoin(upstream, raw)
+            key_bytes = self._find_key(resolved, iv)
+            if key_bytes:
+                return m.group(1) + self._local_key_url(key_bytes) + m.group(3)
+            try:
+                return m.group(1) + self.local_url(resolved) + m.group(3)
+            except ValueError:
+                return m.group(0)
+
+        return HLS_URI_RE.sub(repl, line)
+
+    def _rewrite_playlist(self, text, upstream, kind):
+        if kind == "HLS":
+            if not text.lstrip().startswith("#EXTM3U"):
+                self.failure = "미디어 서버가 HLS 재생 목록을 보내지 않았습니다."
+                return None
+            lines = self._narrow_master(text.splitlines(), upstream)
+            is_master = any(l.startswith("#EXT-X-STREAM-INF:") for l in lines)
+            segments = [] if not is_master else None
+            out = []
+            for line in lines:
+                if line.startswith("#EXT-X-KEY:"):
+                    upper = line.upper()
+                    if "METHOD=SAMPLE-AES" in upper or ("KEYFORMAT=" in upper and 'KEYFORMAT="IDENTITY"' not in upper):
+                        self.failure = "복사 방지로 보호되는 스트림입니다."
+                        return None
+                    out.append(self._rewrite_hls_key(line, upstream))
+                elif line.startswith("#"):
+                    def repl_tag(m):
+                        try:
+                            return m.group(1) + self.local_url(urljoin(upstream, m.group(2).strip())) + m.group(3)
+                        except ValueError:
+                            return m.group(0)
+                    out.append(HLS_URI_RE.sub(repl_tag, line))
+                elif line.strip():
+                    resolved = urljoin(upstream, line.strip())
+                    try:
+                        rewritten = self.local_url(resolved)
+                        if segments is not None:
+                            segments.append(resolved)
+                        out.append(rewritten)
+                    except ValueError:
+                        out.append(line)
+                else:
+                    out.append(line)
+            if segments:
+                idx_map = {}
+                for idx, seg in enumerate(segments):
+                    idx_map.setdefault(seg, idx)
+                self.segment_order = segments
+                self.segment_index = idx_map
+                self._schedule_prefetch(0)
+            return ("\n".join(out) + "\n").encode("utf-8")
+
+        if "<!DOCTYPE" in text or "<ContentProtection" in text:
+            self.failure = "복사 방지로 보호되거나 지원하지 않는 재생 목록입니다."
+            return None
+
+        def repl_dash(m):
+            prefix = m.group(1) if m.group(1) is not None else m.group(4)
+            raw = m.group(2) if m.group(1) is not None else m.group(5)
+            suffix = m.group(3) if m.group(1) is not None else m.group(6)
+            val = raw.replace("&amp;", "&").strip()
+            if not (val.startswith("/") or val.lower().startswith(("http:", "https:"))):
+                return m.group(0)
+            try:
+                loc = self.local_url(urljoin(upstream, val)).replace("&", "&amp;")
+                return prefix + loc + suffix
+            except ValueError:
+                return m.group(0)
+
+        return DASH_URI_RE.sub(repl_dash, text).encode("utf-8")
+
+
+def _ffmpeg_error(stderr_text):
+    lower = (stderr_text or "").lower()
+    if any(t in lower for t in ("sample-aes", "drm", "protected")):
         return "복사 방지로 보호되는 스트림입니다."
-    if "http error 403" in detail or "http error 401" in detail or "http error 451" in detail:
+    if any(f"http error {c}" in lower or f"server returned {c}" in lower for c in (401, 403, 451)):
         return "미디어 서버에서 접근을 거부했습니다. 현재 탭에서 영상이 재생되는지 확인해 주세요."
-    if "http error 404" in detail or "http error 410" in detail:
+    if any(f"http error {c}" in lower or f"server returned {c}" in lower for c in (404, 410)):
         return "재생 주소가 만료되었거나 사라졌습니다. 페이지에서 영상을 다시 재생해 주세요."
-    if "unsupported url" in detail or "no video formats" in detail:
-        return "이 주소에서 저장할 수 있는 영상 또는 음원을 찾지 못했습니다."
-    if "timed out" in detail or "connection reset" in detail or "certificate" in detail:
+    if any(t in lower for t in ("timed out", "connection reset", "tls")):
         return "미디어 서버에 연결하지 못했습니다. 현재 탭에서 영상이 열리는지 확인해 주세요."
     return "영상을 가져오거나 파일을 처리하지 못했습니다."
 
 
-def reject_live(info, *, incomplete=False):
-    if info.get("is_live"):
-        return "실시간 방송은 녹화가 끝난 뒤 다시 시도해 주세요."
-    return None
-
-
 def download(message, output_dir, ffmpeg, ffprobe):
-    from yt_dlp import YoutubeDL
-    from yt_dlp.utils import DownloadError
-
     target = http_url(message.get("url"))._replace(fragment="")
+    kind = str(message.get("kind") or "").upper() or _classify(target.geturl())
+    output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".rabbyt-", dir=output_dir) as work:
-        options = {
-            "allowed_extractors": ["generic", "end"],
-            "cachedir": False,
-            "logger": QuietLogger(),
-            "quiet": True,
-            "noplaylist": True,
-            "playlistend": 1,
-            "ignoreconfig": True,
-            "allow_unplayable_formats": False,
-            "socket_timeout": 15,
-            "retries": 1,
-            "fragment_retries": 1,
-            "skip_unavailable_fragments": False,
-            "ffmpeg_location": ffmpeg,
-            "outtmpl": str(Path(work) / "media.%(ext)s"),
-            "http_headers": request_headers(message, target),
-            "match_filter": reject_live,
-        }
-        try:
-            with YoutubeDL(options) as downloader:
-                load_cookies(downloader.cookiejar, target, message.get("cookies"))
-                downloader.extract_info(target.geturl(), ie_key="Generic", download=True)
-        except DownloadError as error:
-            raise ValueError(media_error(error)) from None
+    with tempfile.TemporaryDirectory(prefix=".wvdl-", dir=output_dir) as work:
+        temp_file = Path(work) / "media.mkv"
+        with MediaRelay(message, target) as relay:
+            local_addr = relay.local_url(target.geturl())
+            cmd = [
+                ffmpeg, "-nostdin", "-hide_banner", "-y", "-xerror", "-loglevel", "warning",
+                "-protocol_whitelist", "http,tcp,crypto", "-rw_timeout", "25000000",
+            ]
+            if kind == "HLS":
+                cmd.extend(["-allowed_extensions", "ALL"])
+            cmd.extend([
+                "-i", local_addr, "-map", "0:v:0?", "-map", "0:a:0?",
+                "-c", "copy", "-map_metadata", "-1", "-f", "matroska", str(temp_file),
+            ])
+            proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+            if proc.returncode != 0:
+                raise ValueError(relay.failure or _ffmpeg_error(proc.stderr))
 
-        candidates = [path for path in Path(work).iterdir() if path.is_file() and path.stat().st_size]
-        if len(candidates) != 1:
+        if not temp_file.is_file() or temp_file.stat().st_size == 0:
             raise ValueError("완성된 미디어 파일을 찾지 못했습니다.")
-        file = candidates[0]
+
         probe = subprocess.run(
-            [ffprobe, "-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(file)],
+            [ffprobe, "-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(temp_file)],
             stdin=subprocess.DEVNULL, capture_output=True, timeout=20, check=False,
         )
-        if probe.returncode or not {b"video", b"audio"} & set(probe.stdout.splitlines()):
+        streams = {line.strip() for line in probe.stdout.splitlines() if line.strip()}
+        if probe.returncode or not ({b"video", b"audio"} & streams):
             raise ValueError("받은 응답에 재생할 수 있는 영상이나 음원이 없습니다.")
 
+        has_video = b"video" in streams
         title = message.get("title")
         title = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]', "_", title if isinstance(title, str) else "")
         title = title[:50].strip(" .") or "영상"
-        extension = file.suffix if re.fullmatch(r"\.[a-zA-Z0-9]{1,12}", file.suffix) else ".media"
-        destination = output_dir / f"{title} - {uuid4().hex[:10]}{extension}"
-        # Staging in the destination directory keeps the final rename atomic.
-        file.replace(destination)
+        ext = ".mkv" if has_video else ".mka"
+        destination = output_dir / f"{title} - {uuid4().hex[:10]}{ext}"
+        temp_file.replace(destination)
         return destination.name
 
 
@@ -191,7 +725,7 @@ def serve(args):
         result = {"ok": False, "error": "브라우저 요청 형식이 올바르지 않습니다."}
     except (ValueError, OverflowError) as error:
         result = {"ok": False, "error": str(error)}
-    except (OSError, subprocess.SubprocessError, ImportError):
+    except (OSError, subprocess.SubprocessError):
         result = {"ok": False, "error": "파일을 검사하거나 저장하지 못했습니다. 저장 폴더와 FFmpeg 설치를 확인해 주세요."}
     send_message(sys.stdout.buffer, result)
 
@@ -199,14 +733,14 @@ def serve(args):
 def browser_paths(browser, user_data_dir):
     if user_data_dir is not None:
         return user_data_dir.resolve() / "NativeMessagingHosts"
-    linux_folder, mac_folder = BROWSER_FOLDERS[browser]
+    linux_folder, mac_folder, _win_reg = BROWSER_FOLDERS[browser]
     if sys.platform == "darwin":
         root = Path.home() / "Library/Application Support" / mac_folder
     elif sys.platform.startswith("linux"):
         config = os.environ.get("CHROME_CONFIG_HOME") or os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config"
         root = Path(os.environ.get("CHROME_USER_DATA_DIR") or Path(config) / linux_folder)
     else:
-        raise SystemExit("저장 도우미는 Linux와 macOS의 Chromium 계열 데스크톱 브라우저를 지원합니다.")
+        raise SystemExit("Windows에서는 레지스트리 등록 경로를 자동 사용합니다.")
     return root / "NativeMessagingHosts"
 
 
@@ -216,37 +750,62 @@ def install(args):
     ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
     if not ffmpeg or not ffprobe:
         raise SystemExit("FFmpeg와 ffprobe를 설치하고 현재 터미널 PATH에서 실행할 수 있게 해 주세요.")
-    if importlib.util.find_spec("yt_dlp") is None:
-        raise SystemExit("같은 Python 환경에 requirements.txt의 패키지를 설치해 주세요.")
+
+    script_path = str(Path(__file__).resolve())
+    output_path = str(args.output.resolve())
+
+    if sys.platform == "win32":
+        import winreg
+
+        base_dir = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "WVdl" / "NativeMessagingHosts"
+        base_dir.mkdir(parents=True, exist_ok=True)
+        launcher = base_dir / f"{HOST}.bat"
+        launcher.write_text(
+            f'@echo off\r\n"{sys.executable}" "{script_path}" serve --output "{output_path}" --ffmpeg "{ffmpeg}" --ffprobe "{ffprobe}"\r\n',
+            encoding="utf-8",
+        )
+        manifest_path = base_dir / f"{HOST}.json"
+        manifest = {
+            "name": HOST,
+            "description": "WVdl media saver",
+            "path": str(launcher.resolve()),
+            "type": "stdio",
+            "allowed_origins": [f"chrome-extension://{args.extension_id}/"],
+        }
+        manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        reg_subkey = BROWSER_FOLDERS[args.browser][2] + "\\" + HOST
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, reg_subkey) as key:
+            winreg.SetValueEx(key, "", 0, winreg.REG_SZ, str(manifest_path.resolve()))
+        print(f"저장 도우미를 등록했습니다. 저장 위치는 {output_path}입니다.")
+        return
 
     if sys.platform not in ("linux", "darwin"):
-        raise SystemExit("저장 도우미는 Linux와 macOS에서 실행할 수 있습니다.")
+        raise SystemExit("지원하지 않는 운영체제입니다.")
     root = browser_paths(args.browser, args.user_data_dir)
     root.mkdir(parents=True, exist_ok=True)
     launcher = root / f"{HOST}.sh"
-    command = [sys.executable, str(Path(__file__).resolve()), "serve", "--output", str(args.output.resolve()),
-               "--ffmpeg", ffmpeg, "--ffprobe", ffprobe]
+    command = [sys.executable, script_path, "serve", "--output", output_path, "--ffmpeg", ffmpeg, "--ffprobe", ffprobe]
     launcher.write_text("#!/bin/sh\nexec " + shlex.join(command) + "\n", encoding="utf-8")
     launcher.chmod(0o700)
     manifest = {
         "name": HOST,
-        "description": "RabbYT Browser media saver",
+        "description": "WVdl media saver",
         "path": str(launcher.resolve()),
         "type": "stdio",
         "allowed_origins": [f"chrome-extension://{args.extension_id}/"],
     }
     (root / f"{HOST}.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    print(f"저장 도우미를 등록했습니다. 저장 위치는 {args.output.resolve()}입니다.")
+    print(f"저장 도우미를 등록했습니다. 저장 위치는 {output_path}입니다.")
 
 
 def main():
-    parser = argparse.ArgumentParser(description="RabbYT Browser 저장 도우미")
+    parser = argparse.ArgumentParser(description="WVdl 저장 도우미")
     commands = parser.add_subparsers(dest="command", required=True)
     setup = commands.add_parser("install", help="브라우저에 저장 도우미 연결")
     setup.add_argument("--browser", choices=BROWSER_FOLDERS, required=True)
     setup.add_argument("--extension-id", required=True)
     setup.add_argument("--user-data-dir", type=Path)
-    setup.add_argument("--output", type=Path, default=Path.home() / "Downloads" / "RabbYT Browser")
+    setup.add_argument("--output", type=Path, default=Path.home() / "Downloads" / "WVdl")
     host = commands.add_parser("serve")
     host.add_argument("--output", type=Path, required=True)
     host.add_argument("--ffmpeg", required=True)
