@@ -31,6 +31,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -69,6 +70,7 @@ final class MediaTransport implements AutoCloseable {
     private final Set<Socket> clients = ConcurrentHashMap.newKeySet();
     private final ConcurrentHashMap<String, byte[]> inlineKeys = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Uri, CompletableFuture<Prefetched>> prefetchCache = new ConcurrentHashMap<>();
+    private final Set<Uri> expectedKeyUris = ConcurrentHashMap.newKeySet();
     private final AtomicInteger keyCounter = new AtomicInteger();
     private final String userAgent;
     private final String referrer;
@@ -76,6 +78,11 @@ final class MediaTransport implements AutoCloseable {
     private final MediaCapture.Snapshot capture;
     private volatile List<Uri> segmentOrder = List.of();
     private volatile Map<Uri, Integer> segmentIndex = Map.of();
+    private volatile double playlistDurationSec;
+    private volatile int totalSegments;
+    private final AtomicInteger completedSegments = new AtomicInteger();
+    private volatile long expectedBytes = -1;
+    private final AtomicLong transferredBytes = new AtomicLong();
     private volatile boolean closed;
     private volatile String failure = "";
 
@@ -106,6 +113,11 @@ final class MediaTransport implements AutoCloseable {
     }
 
     String failure() { return failure; }
+    double playlistDurationSec() { return playlistDurationSec; }
+    int totalSegments() { return totalSegments; }
+    int completedSegments() { return completedSegments.get(); }
+    long expectedBytes() { return expectedBytes; }
+    long transferredBytes() { return transferredBytes.get(); }
 
     private void accept() {
         while (!server.isClosed()) {
@@ -315,6 +327,7 @@ final class MediaTransport implements AutoCloseable {
                                     + "\r\nContent-Length: " + prefetched.body.length + "\r\n");
                             output.write(prefetched.body);
                             output.flush();
+                            completedSegments.incrementAndGet();
                             return;
                         }
                     }
@@ -372,14 +385,36 @@ final class MediaTransport implements AutoCloseable {
                         if (data == null) { status(output, 422); return; }
                         headers(output, 200, "Content-Type: " + mime + "\r\nContent-Length: " + data.length + "\r\n");
                         output.write(data);
+                    } else if (expectedKeyUris.contains(upstream)) {
+                        byte[] keyBuf = new byte[32];
+                        int total = 0;
+                        int r;
+                        while (total < keyBuf.length && (r = body.read(keyBuf, total, keyBuf.length - total)) != -1) {
+                            total += r;
+                        }
+                        if (total != 16 || body.read() != -1) {
+                            failure = "스트림의 구간 암호화 키를 확보하지 못했습니다. 영상을 구간별로 재생한 뒤 다시 시도해 주세요.";
+                            status(output, 422);
+                            return;
+                        }
+                        headers(output, 200, "Content-Type: application/octet-stream\r\nContent-Length: 16\r\n");
+                        output.write(keyBuf, 0, 16);
                     } else {
                         long length = connection.getContentLengthLong();
+                        boolean isSegment = segmentIndex.containsKey(upstream);
+                        if (!isSegment && length > 0 && expectedBytes < 0 && range.isEmpty()) {
+                            expectedBytes = length;
+                        }
                         String contentRange = cleanHeader(connection.getHeaderField("Content-Range"));
                         headers(output, code, "Content-Type: " + mime + "\r\n"
                                 + (length < 0 ? "" : "Content-Length: " + length + "\r\n")
                                 + (contentRange.isEmpty() ? "" : "Content-Range: " + contentRange + "\r\n"));
                         byte[] buffer = new byte[128 * 1024];
-                        for (int read; (read = body.read(buffer)) != -1;) { output.write(buffer, 0, read); }
+                        for (int read; (read = body.read(buffer)) != -1;) {
+                            output.write(buffer, 0, read);
+                            if (!isSegment) { transferredBytes.addAndGet(read); }
+                        }
+                        if (isSegment) { completedSegments.incrementAndGet(); }
                     }
                 }
                 output.flush();
@@ -425,9 +460,18 @@ final class MediaTransport implements AutoCloseable {
             }
             String[] lines = narrowMasterPlaylist(original.split("\\R"), upstream, selectedVariant);
             boolean isMaster = false;
+            java.util.Set<String> distinctKeyUris = new java.util.HashSet<>();
             for (String l : lines) {
-                if (l.startsWith("#EXT-X-STREAM-INF:")) { isMaster = true; break; }
+                if (l.startsWith("#EXT-X-STREAM-INF:")) { isMaster = true; }
+                else if (l.startsWith("#EXT-X-KEY:") && !l.toUpperCase(Locale.ROOT).contains("METHOD=NONE")) {
+                    Matcher km = HLS_URI.matcher(l);
+                    if (km.find()) {
+                        Uri ku = resolve(upstream, km.group(2).trim());
+                        if (ku != null) { distinctKeyUris.add(ku.toString()); }
+                    }
+                }
             }
+            boolean allowKeyFallback = distinctKeyUris.size() <= 1;
             List<Uri> segments = isMaster ? null : new ArrayList<>();
             StringBuilder updated = new StringBuilder(original.length());
             for (String line : lines) {
@@ -437,7 +481,7 @@ final class MediaTransport implements AutoCloseable {
                         failure = "보호된 스트림입니다.";
                         return null;
                     }
-                    updated.append(rewriteHlsKey(line, upstream));
+                    updated.append(rewriteHlsKey(line, upstream, allowKeyFallback));
                 } else if (line.startsWith("#")) {
                     updated.append(rewriteReferences(line, HLS_URI, upstream, false, true));
                 } else if (!line.trim().isEmpty()) {
@@ -450,6 +494,9 @@ final class MediaTransport implements AutoCloseable {
                 updated.append('\n');
             }
             if (segments != null && !segments.isEmpty()) {
+                double parsedDuration = MediaCatalog.parseMediaDuration(original);
+                if (parsedDuration > 0) { playlistDurationSec = parsedDuration; }
+                totalSegments = segments.size();
                 Map<Uri, Integer> indexMap = new HashMap<>(segments.size() * 2);
                 for (int i = 0; i < segments.size(); i++) {
                     indexMap.putIfAbsent(segments.get(i), i);
@@ -541,7 +588,7 @@ final class MediaTransport implements AutoCloseable {
         try { return Long.parseLong(value); } catch (NumberFormatException ignored) { return 0; }
     }
 
-    private String rewriteHlsKey(String line, Uri upstream) {
+    private String rewriteHlsKey(String line, Uri upstream, boolean allowFallback) {
         Matcher ivMatch = HLS_IV.matcher(line);
         String iv = ivMatch.find() ? ivMatch.group(1) : "";
         Matcher match = HLS_URI.matcher(line);
@@ -549,12 +596,13 @@ final class MediaTransport implements AutoCloseable {
         while (match.find()) {
             String raw = match.group(2).trim();
             Uri target = resolve(upstream, raw);
-            byte[] capturedKey = capture == null ? null : capture.findKey(target, iv);
+            byte[] capturedKey = capture == null ? null : capture.findKey(target, iv, allowFallback);
             String replacement;
             if (capturedKey != null && capturedKey.length == 16) {
                 replacement = localKeyUrl(capturedKey);
                 if (BuildConfig.DEBUG) { Log.i(TAG, "using captured key for " + (target == null ? raw : target.getHost())); }
             } else {
+                if (target != null) { expectedKeyUris.add(target); }
                 replacement = target == null ? raw : localUrl(target);
             }
             match.appendReplacement(updated, Matcher.quoteReplacement(match.group(1) + replacement + match.group(3)));

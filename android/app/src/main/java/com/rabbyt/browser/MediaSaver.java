@@ -5,14 +5,15 @@ import android.content.ContentValues;
 import android.content.Context;
 import android.net.Uri;
 import android.os.Environment;
+import android.os.SystemClock;
 import android.provider.MediaStore;
 import android.util.Log;
 
 import com.arthenica.ffmpegkit.FFmpegKit;
 import com.arthenica.ffmpegkit.FFmpegKitConfig;
-import com.arthenica.ffmpegkit.LogRedirectionStrategy;
 import com.arthenica.ffmpegkit.FFmpegSession;
 import com.arthenica.ffmpegkit.FFprobeKit;
+import com.arthenica.ffmpegkit.LogRedirectionStrategy;
 import com.arthenica.ffmpegkit.MediaInformation;
 import com.arthenica.ffmpegkit.ReturnCode;
 
@@ -29,14 +30,15 @@ import java.util.concurrent.Executor;
 
 final class MediaSaver {
     interface Listener {
-        void onProgress(long seconds);
-        void onFinished(String filename, String error);
+        void onProgress(int percent, long processedSec, long totalSec, long etaSec);
+        void onFinished(String filename, String error, boolean canceled);
     }
 
     private final Context context;
     private final Executor worker;
     private final Listener listener;
     private volatile long sessionId = -1;
+    private volatile MediaTransport activeTransport;
     private volatile boolean canceled;
 
     MediaSaver(Context context, Executor worker, Listener listener) {
@@ -45,29 +47,70 @@ final class MediaSaver {
         this.listener = listener;
     }
 
-    void save(MediaSource source, String userAgent, MediaCapture.Snapshot capture) {
+    void save(MediaSource source, String userAgent, MediaCapture.Snapshot capture, double knownDurationSec) {
         worker.execute(() -> {
+            if (canceled) {
+                listener.onFinished(null, "저장을 취소했습니다.", true);
+                return;
+            }
             File file = null;
             MediaTransport transport = null;
             try {
                 file = File.createTempFile("rb-media-", ".mkv", context.getCacheDir());
                 File input = file;
                 transport = new MediaTransport(userAgent, source.referrer(), source.selectedVariant(), capture);
+                activeTransport = transport;
                 MediaTransport relay = transport;
                 FFmpegKitConfig.setLogRedirectionStrategy(LogRedirectionStrategy.NEVER_PRINT_LOGS);
                 List<String> args = arguments(relay.localUrl(source.uri()), source.kind(), input);
+                final long[] startMs = {0L};
+                final long[] lastEmitMs = {0L};
+                final double[] smoothedEta = {-1.0};
                 FFmpegSession session = FFmpegKit.executeWithArgumentsAsync(args.toArray(new String[0]), result ->
                         worker.execute(() -> {
+                            activeTransport = null;
                             try (relay) { finish(source, input, result, relay.failure()); }
                         }), null,
-                        stats -> listener.onProgress((long) (stats.getTime() / 1000)));
+                        stats -> {
+                            if (canceled) { return; }
+                            long now = SystemClock.elapsedRealtime();
+                            if (startMs[0] == 0L) { startMs[0] = now; }
+                            if (now - lastEmitMs[0] < 650L) { return; }
+                            lastEmitMs[0] = now;
+
+                            double processedSec = Math.max(0.0, stats.getTime() / 1000.0);
+                            double totalSec = relay.playlistDurationSec() > 0 ? relay.playlistDurationSec() : knownDurationSec;
+
+                            double fraction = -1.0;
+                            if (totalSec > 0) {
+                                fraction = Math.max(0.0, Math.min(0.99, processedSec / totalSec));
+                            } else if (relay.totalSegments() > 0) {
+                                fraction = Math.max(0.0, Math.min(0.99, (double) relay.completedSegments() / relay.totalSegments()));
+                            } else if (relay.expectedBytes() > 0) {
+                                fraction = Math.max(0.0, Math.min(0.99, (double) relay.transferredBytes() / relay.expectedBytes()));
+                            }
+
+                            int percent = fraction >= 0 ? (int) Math.round(fraction * 100.0) : -1;
+                            long etaSec = -1L;
+                            double elapsedSec = (now - startMs[0]) / 1000.0;
+                            if (fraction >= 0.015 && elapsedSec >= 2.0) {
+                                double rawEta = elapsedSec * (1.0 - fraction) / fraction;
+                                smoothedEta[0] = smoothedEta[0] < 0 ? rawEta : (smoothedEta[0] * 0.7 + rawEta * 0.3);
+                                etaSec = Math.max(1L, Math.round(smoothedEta[0]));
+                            }
+                            listener.onProgress(percent, Math.round(processedSec), totalSec > 0 ? Math.round(totalSec) : 0L, etaSec);
+                        });
                 sessionId = session.getSessionId();
-                if (canceled) { FFmpegKit.cancel(sessionId); }
+                if (canceled) {
+                    FFmpegKit.cancel(sessionId);
+                    relay.close();
+                }
             } catch (IOException | RuntimeException | LinkageError failure) {
+                activeTransport = null;
                 if (transport != null) { transport.close(); }
                 if (file != null) { file.delete(); }
                 if (BuildConfig.DEBUG) { Log.i("RabbYTBrowser", "start failed " + failure.getClass().getSimpleName()); }
-                listener.onFinished(null, "미디어 다운로드를 시작하지 못했습니다.");
+                listener.onFinished(null, canceled ? "저장을 취소했습니다." : "미디어 다운로드를 시작하지 못했습니다.", canceled);
             }
         });
     }
@@ -76,12 +119,14 @@ final class MediaSaver {
         canceled = true;
         long current = sessionId;
         if (current >= 0) { FFmpegKit.cancel(current); }
+        MediaTransport relay = activeTransport;
+        if (relay != null) { relay.close(); }
     }
 
     private void finish(MediaSource source, File file, FFmpegSession result, String transportFailure) {
         try {
             if (canceled || ReturnCode.isCancel(result.getReturnCode())) {
-                listener.onFinished(null, "저장을 취소했습니다.");
+                listener.onFinished(null, "저장을 취소했습니다.", true);
                 return;
             }
             if (!ReturnCode.isSuccess(result.getReturnCode())) {
@@ -90,14 +135,14 @@ final class MediaSaver {
                     if (out != null && out.length() > 600) { out = out.substring(out.length() - 600); }
                     Log.i("RabbYTBrowser", "ffmpeg failed rc=" + result.getReturnCode() + " out=" + out);
                 }
-                listener.onFinished(null, transportFailure.isEmpty() ? downloadError(result.getOutput()) : transportFailure);
+                listener.onFinished(null, transportFailure.isEmpty() ? downloadError(result.getOutput()) : transportFailure, false);
                 return;
             }
             MediaInformation info = FFprobeKit.getMediaInformation(file.getAbsolutePath()).getMediaInformation();
             boolean hasVideo = info != null && info.getStreams().stream().anyMatch(stream -> "video".equals(stream.getType()));
             boolean hasAudio = info != null && info.getStreams().stream().anyMatch(stream -> "audio".equals(stream.getType()));
             if ((!hasVideo && !hasAudio) || file.length() == 0) {
-                listener.onFinished(null, "재생할 수 있는 영상이나 음원 데이터를 찾지 못했습니다.");
+                listener.onFinished(null, "재생할 수 있는 영상이나 음원 데이터를 찾지 못했습니다.", false);
                 return;
             }
             if (BuildConfig.DEBUG) {
@@ -108,9 +153,9 @@ final class MediaSaver {
                     + new SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.ROOT).format(new Date());
             String filename = basename + (hasVideo ? ".mkv" : ".mka");
             publish(file, filename, hasVideo ? "video/x-matroska" : "audio/x-matroska");
-            listener.onFinished(filename, null);
+            listener.onFinished(filename, null, false);
         } catch (IOException | RuntimeException | LinkageError failure) {
-            listener.onFinished(null, canceled ? "저장을 취소했습니다." : "파일을 확인하거나 다운로드 폴더에 저장하지 못했습니다.");
+            listener.onFinished(null, canceled ? "저장을 취소했습니다." : "파일을 확인하거나 다운로드 폴더에 저장하지 못했습니다.", canceled);
         } finally {
             file.delete();
         }

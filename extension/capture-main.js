@@ -7,9 +7,41 @@
   const origAlert = typeof window.alert === "function" ? window.alert.bind(window) : null;
   const origConfirm = typeof window.confirm === "function" ? window.confirm.bind(window) : null;
 
+  let savedSeek = null;
+  const findMainVideo = () => {
+    const vids = Array.from(document.querySelectorAll("video"));
+    if (!vids.length) return null;
+    vids.sort((a, b) => ((b.duration || 0) - (a.duration || 0)) || ((b.videoHeight || 0) - (a.videoHeight || 0)));
+    return vids[0];
+  };
+
   window.addEventListener("message", (ev) => {
-    if (ev.source === window && ev.data && typeof ev.data.__wvdlGuard === "boolean") {
+    if (ev.source !== window || !ev.data) return;
+    if (typeof ev.data.__wvdlGuard === "boolean") {
       guardEnabled = ev.data.__wvdlGuard;
+    } else if (ev.data.__wvdlSeek) {
+      const v = findMainVideo();
+      if (!v) return;
+      const cmd = ev.data.__wvdlSeek;
+      if (cmd.restore) {
+        if (savedSeek) {
+          const st = savedSeek;
+          savedSeek = null;
+          try { v.currentTime = st.time; } catch (_) {}
+          try { v.muted = st.muted; } catch (_) {}
+          if (st.paused) { try { v.pause(); } catch (_) {} }
+        }
+      } else if (typeof cmd.time === "number" && isFinite(cmd.time) && cmd.time >= 0) {
+        if (!savedSeek) {
+          savedSeek = { time: v.currentTime || 0, paused: v.paused, muted: v.muted };
+          v.muted = true;
+        }
+        v.currentTime = cmd.time;
+        if (v.paused) {
+          const p = v.play();
+          if (p && typeof p.catch === "function") p.catch(() => {});
+        }
+      }
     }
   });
 
@@ -73,9 +105,9 @@
     if (!bytes || bytes.length !== 16) return;
     const key = toB64(bytes);
     const iv = ivData ? toHex(ivData) : "";
-    const sig = source + "|" + (url || "") + "|" + iv + "|" + key;
+    const sig = url ? (source + "|" + url + "|" + key) : (source + "||" + iv + "|" + key);
     if (seenKeys.has(sig)) return;
-    if (seenKeys.size > 120) seenKeys.clear();
+    if (seenKeys.size > 240) seenKeys.clear();
     seenKeys.add(sig);
     post({ type: "key", url: url || "", key, iv, source });
   };

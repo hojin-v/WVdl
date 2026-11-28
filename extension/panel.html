@@ -25,6 +25,13 @@
       <button id="scan" type="button" disabled>다시 찾기</button>
     </div>
     <p id="message" role="status" class="status">페이지를 열면 영상과 화질 정보를 자동으로 감지합니다.</p>
+    <section id="queueSection" class="queue-box" hidden aria-label="추출 대기열">
+      <div class="queue-head">
+        <strong id="queueTitle">추출 대기열</strong>
+        <button id="queueAction" type="button" class="mini-btn"></button>
+      </div>
+      <div id="queueList" class="queue-list"></div>
+    </section>
     <section id="results" aria-label="감지된 미디어"></section>
   </main>
 </body>

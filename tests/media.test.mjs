@@ -6,6 +6,7 @@ import {
   mediaType,
   mediaUrl,
   mergeCandidate,
+  parseHlsKeySchedule,
   parseMasterVariants,
   parseMediaDuration,
   upsertPlaylistItem,
@@ -80,4 +81,25 @@ test("enrich single-variant HLS with video metadata and identify ad MP4 chunks",
   assert.equal(items[0].videoHeight, 1080);
   assert.equal(isLikelyAdItem({ url: "https://ad.example/1949_AbCdEf_1795781862.mp4", type: "MP4" }), true);
   assert.equal(isLikelyAdItem(items[0]), false);
+});
+
+test("extract rotating HLS key schedule and ignore preview gif thumbnails", () => {
+  assert.equal(mediaType(mediaUrl("https://cdn.example/preview.gif"), "video/mp4"), null);
+  const body = [
+    "#EXTM3U",
+    '#EXT-X-KEY:METHOD=AES-128,URI="/v/session?p=0"',
+    "#EXTINF:10.0,",
+    "seg0.ts",
+    "#EXTINF:10.0,",
+    "seg1.ts",
+    '#EXT-X-KEY:METHOD=AES-128,URI="/v/session?p=1"',
+    "#EXTINF:10.0,",
+    "seg2.ts",
+  ].join("\n");
+  const schedule = parseHlsKeySchedule("https://cdn.example/cast/v.html", body);
+  assert.equal(schedule.length, 2);
+  assert.equal(schedule[0].uri, "https://cdn.example/v/session?p=0");
+  assert.equal(schedule[0].seekSec, 0.5);
+  assert.equal(schedule[1].uri, "https://cdn.example/v/session?p=1");
+  assert.equal(schedule[1].seekSec, 20.5);
 });

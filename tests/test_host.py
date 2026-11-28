@@ -76,6 +76,62 @@ class HostTest(unittest.TestCase):
             key_url = rewritten.split('URI="', 1)[1].split('"', 1)[0]
             self.assertEqual(raw_key, urlopen(key_url, timeout=5).read())
 
+    def test_relay_does_not_reuse_single_key_for_rotating_key_playlist(self):
+        key0 = b"0123456789abcdef"
+        key1 = b"fedcba9876543210"
+        m3u8 = (
+            "#EXTM3U\n"
+            "#EXT-X-VERSION:6\n"
+            '#EXT-X-KEY:METHOD=AES-128,URI="/v/session?p=0"\n'
+            "#EXTINF:1.0,\n"
+            "https://cdn.example.test/seg0.ts\n"
+            '#EXT-X-KEY:METHOD=AES-128,URI="/v/session?p=1"\n'
+            "#EXTINF:1.0,\n"
+            "https://cdn.example.test/seg1.ts\n"
+        )
+        msg = {
+            "url": "https://cdn.example.test/v/list.m3u8",
+            "kind": "HLS",
+            "captured_playlists": {
+                "https://cdn.example.test/v/list.m3u8": {
+                    "body": m3u8,
+                    "content_type": "application/vnd.apple.mpegurl",
+                    "kind": "HLS",
+                }
+            },
+            "captured_keys": {
+                "by_uri": {
+                    "https://cdn.example.test/v/session?p=0": base64.b64encode(key0).decode("ascii"),
+                    "https://cdn.example.test/v/session?p=1": base64.b64encode(key1).decode("ascii"),
+                },
+                "by_path": {
+                    "https://cdn.example.test/v/session": base64.b64encode(key0).decode("ascii"),
+                },
+            },
+        }
+        target = http_url(msg["url"])
+        with MediaRelay(msg, target) as relay:
+            rewritten = urlopen(relay.local_url(msg["url"]), timeout=5).read().decode("utf-8")
+            key_urls = [line.split('URI="', 1)[1].split('"', 1)[0] for line in rewritten.splitlines() if "#EXT-X-KEY:" in line]
+            self.assertEqual(2, len(key_urls))
+            self.assertEqual(key0, urlopen(key_urls[0], timeout=5).read())
+            self.assertEqual(key1, urlopen(key_urls[1], timeout=5).read())
+
+        msg_partial = {
+            **msg,
+            "captured_keys": {
+                "by_uri": {"https://cdn.example.test/v/session?p=0": base64.b64encode(key0).decode("ascii")},
+                "by_path": {"https://cdn.example.test/v/session": base64.b64encode(key0).decode("ascii")},
+                "fallback": base64.b64encode(key0).decode("ascii"),
+            },
+        }
+        with MediaRelay(msg_partial, target) as relay:
+            rewritten = urlopen(relay.local_url(msg["url"]), timeout=5).read().decode("utf-8")
+            key_urls = [line.split('URI="', 1)[1].split('"', 1)[0] for line in rewritten.splitlines() if "#EXT-X-KEY:" in line]
+            self.assertIn("/__key__/k1", key_urls[0])
+            self.assertNotIn("/__key__/", key_urls[1])
+            self.assertIn("https://cdn.example.test/v/session?p=1", relay.expected_key_urls)
+
 
 class FixtureServer(SimpleHTTPRequestHandler):
     extensions_map = {**SimpleHTTPRequestHandler.extensions_map, ".m3u8": "application/vnd.apple.mpegurl", ".mpd": "application/dash+xml"}

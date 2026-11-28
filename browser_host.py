@@ -197,10 +197,16 @@ class MediaRelay:
                     pass
 
         self.inline_keys = {}
+        self.expected_key_urls = set()
         self._key_seq = 0
         self._lock = threading.Lock()
         self.segment_order = []
         self.segment_index = {}
+        self.playlist_duration_sec = 0.0
+        self.total_segments = 0
+        self.completed_segments = 0
+        self.expected_bytes = -1
+        self.transferred_bytes = 0
         self.prefetch_cache = {}
         self.prefetcher = ThreadPoolExecutor(max_workers=PREFETCH_THREADS)
         self.closed = False
@@ -270,12 +276,14 @@ class MediaRelay:
             self.inline_keys[kid] = key_bytes
         return f"http://127.0.0.1:{self.server.server_port}/{self.secret}/__key__/{kid}"
 
-    def _find_key(self, key_url, iv_raw):
+    def _find_key(self, key_url, iv_raw, allow_fallback=True):
         if key_url and key_url in self.keys_by_uri:
             return self.keys_by_uri[key_url]
         iv = _normalize_iv(iv_raw)
         if iv and iv in self.keys_by_iv:
             return self.keys_by_iv[iv]
+        if not allow_fallback:
+            return None
         if key_url:
             op = _origin_and_path(key_url)
             if op in self.keys_by_path:
@@ -440,6 +448,8 @@ class MediaRelay:
                             return
                         if "body" in prefetched:
                             self._send_bytes(handler, prefetched["code"], prefetched["content_type"], prefetched["body"], method)
+                            with self._lock:
+                                self.completed_segments += 1
                             return
 
         last_err = None
@@ -481,9 +491,20 @@ class MediaRelay:
                             return
                         self._send_bytes(handler, 200, ct, data, method)
                         return
+                    if upstream in self.expected_key_urls:
+                        key_raw = resp.read(33)
+                        if len(key_raw) != 16:
+                            self.failure = "스트림의 구간 암호화 키를 확보하지 못했습니다. 영상을 구간별로 재생한 뒤 다시 시도해 주세요."
+                            self._send_bytes(handler, 422, "text/plain", b"", method)
+                            return
+                        self._send_bytes(handler, 200, "application/octet-stream", key_raw, method)
+                        return
                     handler.send_response(code)
                     handler.send_header("Content-Type", ct)
                     cl = resp.headers.get("Content-Length")
+                    is_segment = upstream in self.segment_index
+                    if not is_segment and cl and cl.isdigit() and self.expected_bytes < 0 and not range_hdr:
+                        self.expected_bytes = int(cl)
                     if cl:
                         handler.send_header("Content-Length", cl)
                     cr = resp.headers.get("Content-Range")
@@ -496,6 +517,12 @@ class MediaRelay:
                         if not chunk:
                             break
                         handler.wfile.write(chunk)
+                        if not is_segment:
+                            with self._lock:
+                                self.transferred_bytes += len(chunk)
+                    if is_segment:
+                        with self._lock:
+                            self.completed_segments += 1
                     return
             except HTTPError as err:
                 if 300 <= err.code < 400 and err.headers and err.headers.get("Location"):
@@ -580,16 +607,17 @@ class MediaRelay:
             return [*headers, best_inf, best_uri]
         return lines
 
-    def _rewrite_hls_key(self, line, upstream):
+    def _rewrite_hls_key(self, line, upstream, allow_fallback=True):
         iv_match = HLS_IV_RE.search(line)
         iv = iv_match.group(1) if iv_match else ""
 
         def repl(m):
             raw = m.group(2).strip()
             resolved = urljoin(upstream, raw)
-            key_bytes = self._find_key(resolved, iv)
+            key_bytes = self._find_key(resolved, iv, allow_fallback=allow_fallback)
             if key_bytes:
                 return m.group(1) + self._local_key_url(key_bytes) + m.group(3)
+            self.expected_key_urls.add(resolved)
             try:
                 return m.group(1) + self.local_url(resolved) + m.group(3)
             except ValueError:
@@ -604,6 +632,13 @@ class MediaRelay:
                 return None
             lines = self._narrow_master(text.splitlines(), upstream)
             is_master = any(l.startswith("#EXT-X-STREAM-INF:") for l in lines)
+            distinct_keys = set()
+            for l in lines:
+                if l.startswith("#EXT-X-KEY:") and "METHOD=NONE" not in l.upper():
+                    km = HLS_URI_RE.search(l)
+                    if km:
+                        distinct_keys.add(urljoin(upstream, km.group(2).strip()))
+            allow_fallback = len(distinct_keys) <= 1
             segments = [] if not is_master else None
             out = []
             for line in lines:
@@ -612,7 +647,7 @@ class MediaRelay:
                     if "METHOD=SAMPLE-AES" in upper or ("KEYFORMAT=" in upper and 'KEYFORMAT="IDENTITY"' not in upper):
                         self.failure = "복사 방지로 보호되는 스트림입니다."
                         return None
-                    out.append(self._rewrite_hls_key(line, upstream))
+                    out.append(self._rewrite_hls_key(line, upstream, allow_fallback=allow_fallback))
                 elif line.startswith("#"):
                     def repl_tag(m):
                         try:
@@ -632,6 +667,17 @@ class MediaRelay:
                 else:
                     out.append(line)
             if segments:
+                dur = 0.0
+                for raw_line in text.splitlines():
+                    m = re.match(r"^#EXTINF:([0-9.]+)", raw_line.strip(), re.IGNORECASE)
+                    if m:
+                        try:
+                            dur += float(m.group(1))
+                        except ValueError:
+                            pass
+                if dur > 0:
+                    self.playlist_duration_sec = dur
+                self.total_segments = len(segments)
                 idx_map = {}
                 for idx, seg in enumerate(segments):
                     idx_map.setdefault(seg, idx)
@@ -673,9 +719,10 @@ def _ffmpeg_error(stderr_text):
     return "영상을 가져오거나 파일을 처리하지 못했습니다."
 
 
-def download(message, output_dir, ffmpeg, ffprobe):
+def download(message, output_dir, ffmpeg, ffprobe, on_progress=None, cancel_event=None):
     target = http_url(message.get("url"))._replace(fragment="")
     kind = str(message.get("kind") or "").upper() or _classify(target.geturl())
+    known_duration = float(message.get("duration_sec") or 0)
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".wvdl-", dir=output_dir) as work:
@@ -684,6 +731,7 @@ def download(message, output_dir, ffmpeg, ffprobe):
             local_addr = relay.local_url(target.geturl())
             cmd = [
                 ffmpeg, "-nostdin", "-hide_banner", "-y", "-xerror", "-loglevel", "warning",
+                "-nostats", "-progress", "pipe:1",
                 "-protocol_whitelist", "http,tcp,crypto", "-rw_timeout", "25000000",
             ]
             if kind == "HLS":
@@ -692,9 +740,84 @@ def download(message, output_dir, ffmpeg, ffprobe):
                 "-i", local_addr, "-map", "0:v:0?", "-map", "0:a:0?",
                 "-c", "copy", "-map_metadata", "-1", "-f", "matroska", str(temp_file),
             ])
-            proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
+            proc = subprocess.Popen(
+                cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            stderr_chunks = []
+
+            def read_stderr():
+                if proc.stderr:
+                    stderr_chunks.append(proc.stderr.read())
+
+            err_thread = threading.Thread(target=read_stderr, daemon=True)
+            err_thread.start()
+
+            def watch_cancel():
+                if cancel_event is None:
+                    return
+                cancel_event.wait()
+                if proc.poll() is None:
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+                    relay.closed = True
+
+            if cancel_event is not None:
+                threading.Thread(target=watch_cancel, daemon=True).start()
+
+            start_t = None
+            last_emit = 0.0
+            smoothed_eta = -1.0
+            if proc.stdout:
+                for line in proc.stdout:
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
+                    line = line.strip()
+                    if not line.startswith("out_time_us="):
+                        continue
+                    try:
+                        us = int(line.split("=", 1)[1])
+                    except ValueError:
+                        continue
+                    if us < 0:
+                        continue
+                    now = time.monotonic()
+                    if start_t is None:
+                        start_t = now
+                    if on_progress is None or now - last_emit < 0.7:
+                        continue
+                    last_emit = now
+                    processed = us / 1_000_000.0
+                    total = relay.playlist_duration_sec or known_duration
+                    fraction = -1.0
+                    if total > 0:
+                        fraction = max(0.0, min(0.99, processed / total))
+                    elif relay.total_segments > 0:
+                        fraction = max(0.0, min(0.99, relay.completed_segments / relay.total_segments))
+                    elif relay.expected_bytes > 0:
+                        fraction = max(0.0, min(0.99, relay.transferred_bytes / relay.expected_bytes))
+                    percent = int(round(fraction * 100.0)) if fraction >= 0 else -1
+                    eta_sec = -1
+                    elapsed = now - start_t
+                    if fraction >= 0.015 and elapsed >= 2.0:
+                        raw_eta = elapsed * (1.0 - fraction) / fraction
+                        smoothed_eta = raw_eta if smoothed_eta < 0 else (smoothed_eta * 0.7 + raw_eta * 0.3)
+                        eta_sec = max(1, int(round(smoothed_eta)))
+                    on_progress({
+                        "type": "progress",
+                        "percent": percent,
+                        "processed_sec": int(round(processed)),
+                        "total_sec": int(round(total)) if total > 0 else 0,
+                        "eta_sec": eta_sec,
+                    })
+
+            proc.wait()
+            err_thread.join(timeout=3)
+            if cancel_event is not None and cancel_event.is_set():
+                raise ValueError("저장을 취소했습니다.")
             if proc.returncode != 0:
-                raise ValueError(relay.failure or _ffmpeg_error(proc.stderr))
+                raise ValueError(relay.failure or _ffmpeg_error("".join(stderr_chunks)))
 
         if not temp_file.is_file() or temp_file.stat().st_size == 0:
             raise ValueError("완성된 미디어 파일을 찾지 못했습니다.")
@@ -718,16 +841,40 @@ def download(message, output_dir, ffmpeg, ffprobe):
 
 
 def serve(args):
+    write_lock = threading.Lock()
+    cancel_event = threading.Event()
+
+    def emit(payload):
+        with write_lock:
+            try:
+                send_message(sys.stdout.buffer, payload)
+            except OSError:
+                cancel_event.set()
+
     try:
-        filename = download(read_message(sys.stdin.buffer), args.output, args.ffmpeg, args.ffprobe)
-        result = {"ok": True, "filename": filename}
+        message = read_message(sys.stdin.buffer)
+
+        def watch_stdin():
+            while not cancel_event.is_set():
+                chunk = sys.stdin.buffer.read(1)
+                if not chunk:
+                    cancel_event.set()
+                    return
+
+        threading.Thread(target=watch_stdin, daemon=True).start()
+        filename = download(
+            message, args.output, args.ffmpeg, args.ffprobe,
+            on_progress=emit, cancel_event=cancel_event,
+        )
+        result = {"type": "done", "ok": True, "filename": filename}
     except json.JSONDecodeError:
-        result = {"ok": False, "error": "브라우저 요청 형식이 올바르지 않습니다."}
+        result = {"type": "done", "ok": False, "error": "브라우저 요청 형식이 올바르지 않습니다."}
     except (ValueError, OverflowError) as error:
-        result = {"ok": False, "error": str(error)}
+        result = {"type": "done", "ok": False, "error": str(error), "canceled": cancel_event.is_set()}
     except (OSError, subprocess.SubprocessError):
-        result = {"ok": False, "error": "파일을 검사하거나 저장하지 못했습니다. 저장 폴더와 FFmpeg 설치를 확인해 주세요."}
-    send_message(sys.stdout.buffer, result)
+        result = {"type": "done", "ok": False, "error": "파일을 검사하거나 저장하지 못했습니다. 저장 폴더와 FFmpeg 설치를 확인해 주세요."}
+    if not cancel_event.is_set():
+        emit(result)
 
 
 def browser_paths(browser, user_data_dir):

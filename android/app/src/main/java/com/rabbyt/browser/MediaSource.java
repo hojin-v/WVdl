@@ -55,7 +55,7 @@ final class MediaSource {
         if (extension.equals("mpd") || mime.equals("application/dash+xml")) { return "DASH"; }
         if (mime.equals("video/mp2t") || SPLIT_FILE.matcher(path).find()) { return ""; }
         return switch (extension) {
-            case "ts", "m4s", "cmfa", "cmfv" -> "";
+            case "ts", "m4s", "cmfa", "cmfv", "gif", "png", "jpg", "jpeg", "webp", "svg", "ico" -> "";
             case "mp4", "m4v", "m4a", "mov", "webm", "ogv", "ogg", "mkv", "mp3", "aac", "flac", "wav" ->
                     extension.toUpperCase(Locale.ROOT);
             default -> mime.startsWith("video/") || mime.startsWith("audio/") ? "미디어" : "";

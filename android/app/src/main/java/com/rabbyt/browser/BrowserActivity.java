@@ -1,10 +1,13 @@
 package com.rabbyt.browser;
 
+import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -34,10 +37,13 @@ import android.webkit.WebViewClient;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
 
+import androidx.webkit.JavaScriptReplyProxy;
 import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewFeature;
 
@@ -49,12 +55,10 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 
 public final class BrowserActivity extends Activity {
     private static final String TAG = "RabbYTBrowser";
-    private static final ExecutorService MEDIA_WORKER = Executors.newSingleThreadExecutor();
+    private static final int REQ_NOTIFICATIONS = 101;
     private static final String SCAN = """
             (() => {
                 const sources = [];
@@ -321,21 +325,28 @@ public final class BrowserActivity extends Activity {
     private final MediaCapture capture = new MediaCapture();
     private WebView page;
     private EditText address;
+    private ProgressBar progressBar;
     private TextView status;
     private Button pickButton;
-    private Button listButton;
+    private Button queueButton;
     private Button cancelButton;
+    private AlertDialog queueDialog;
+    private LinearLayout queueListContainer;
     private final List<Uri> frames = new ArrayList<>();
+    private List<DownloadService.Job> downloadJobs = List.of();
     private volatile String currentPage = "";
     private volatile int pageGeneration;
     private volatile boolean allowInitialRedirect;
     private boolean protectedMedia;
     private boolean scanning;
     private boolean pickMode;
-    private MediaSaver saver;
-    private String activeQualityLabel = "";
-    private long lastProgress;
     private OnBackInvokedCallback backCallback;
+
+    private final DownloadService.Listener queueListener = jobs -> {
+        if (isDestroyed()) { return; }
+        downloadJobs = jobs;
+        updateDownloadUi();
+    };
 
     private final Runnable poll = new Runnable() {
         @Override public void run() {
@@ -365,16 +376,22 @@ public final class BrowserActivity extends Activity {
 
     @Override protected void onStart() {
         super.onStart();
+        DownloadService.addListener(queueListener);
         handler.post(poll);
     }
 
     @Override protected void onStop() {
         handler.removeCallbacks(poll);
+        DownloadService.removeListener(queueListener);
         super.onStop();
     }
 
     @Override protected void onDestroy() {
-        if (saver != null) { saver.cancel(); }
+        if (queueDialog != null) {
+            try { queueDialog.dismiss(); } catch (RuntimeException ignored) { }
+            queueDialog = null;
+            queueListContainer = null;
+        }
         if (Build.VERSION.SDK_INT >= 33 && backCallback != null) {
             getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback);
         }
@@ -441,7 +458,7 @@ public final class BrowserActivity extends Activity {
             WebViewCompat.addWebMessageListener(page, MediaCapture.BRIDGE_NAME, Set.of("*"),
                     (view, message, sourceOrigin, isMainFrame, replyProxy) -> {
                         int generation = pageGeneration;
-                        capture.handleMessage(message.getData(), new MediaCapture.Listener() {
+                        capture.handleMessage(message.getData(), replyProxy, new MediaCapture.Listener() {
                             @Override
                             public void onPlaylistCaptured(String url, String kind, String contentType,
                                                            String referrer, boolean mainFrame, String body) {
@@ -487,6 +504,19 @@ public final class BrowserActivity extends Activity {
         footer.setBackgroundColor(Color.rgb(24, 26, 31));
         footer.setPadding(dp(10), dp(8), dp(10), dp(8));
 
+        progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progressBar.setMax(100);
+        progressBar.setProgressTintList(ColorStateList.valueOf(Color.rgb(16, 185, 129)));
+        progressBar.setProgressBackgroundTintList(ColorStateList.valueOf(Color.rgb(45, 51, 61)));
+        progressBar.setVisibility(View.GONE);
+        LinearLayout.LayoutParams pbLp = new LinearLayout.LayoutParams(-1, dp(4));
+        pbLp.bottomMargin = dp(6);
+        footer.addView(progressBar, pbLp);
+
+        LinearLayout statusRow = new LinearLayout(this);
+        statusRow.setOrientation(LinearLayout.HORIZONTAL);
+        statusRow.setGravity(Gravity.CENTER_VERTICAL);
+
         status = new TextView(this);
         status.setId(View.generateViewId());
         status.setTextSize(13);
@@ -495,7 +525,18 @@ public final class BrowserActivity extends Activity {
         status.setEllipsize(TextUtils.TruncateAt.END);
         status.setPadding(dp(4), 0, dp(4), dp(6));
         status.setText("주소를 입력해 페이지를 여세요.");
-        footer.addView(status, new LinearLayout.LayoutParams(-1, -2));
+        status.setOnClickListener(v -> { if (!downloadJobs.isEmpty()) { showQueueDialog(); } });
+        statusRow.addView(status, new LinearLayout.LayoutParams(0, -2, 1));
+
+        cancelButton = styledButton("취소", Color.rgb(185, 28, 28), Color.WHITE, this::cancelActiveJob);
+        cancelButton.setTextSize(12);
+        cancelButton.setPadding(dp(10), 0, dp(10), 0);
+        cancelButton.setVisibility(View.GONE);
+        LinearLayout.LayoutParams cancelLp = new LinearLayout.LayoutParams(-2, dp(30));
+        cancelLp.leftMargin = dp(6);
+        cancelLp.bottomMargin = dp(6);
+        statusRow.addView(cancelButton, cancelLp);
+        footer.addView(statusRow, new LinearLayout.LayoutParams(-1, -2));
 
         LinearLayout actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.HORIZONTAL);
@@ -503,23 +544,19 @@ public final class BrowserActivity extends Activity {
 
         pickButton = styledButton("화면에서 선택", Color.rgb(45, 51, 61), Color.rgb(241, 245, 249), this::togglePickMode);
         pickButton.setTypeface(null, Typeface.BOLD);
-        LinearLayout.LayoutParams pickLp = new LinearLayout.LayoutParams(0, dp(44), 1);
-        pickLp.rightMargin = dp(8);
-        actions.addView(pickButton, pickLp);
+        actions.addView(pickButton, new LinearLayout.LayoutParams(0, dp(44), 1));
 
-        listButton = styledButton("목록", Color.rgb(45, 51, 61), Color.rgb(226, 232, 240), this::selectFromList);
-        actions.addView(listButton, new LinearLayout.LayoutParams(-2, dp(44)));
-
-        cancelButton = styledButton("취소", Color.rgb(185, 28, 28), Color.WHITE, () -> { if (saver != null) { saver.cancel(); } });
-        cancelButton.setVisibility(View.GONE);
-        LinearLayout.LayoutParams cancelLp = new LinearLayout.LayoutParams(-2, dp(44));
-        cancelLp.leftMargin = dp(8);
-        actions.addView(cancelButton, cancelLp);
+        queueButton = styledButton("대기열", Color.rgb(30, 58, 138), Color.rgb(224, 242, 254), this::showQueueDialog);
+        queueButton.setVisibility(View.GONE);
+        LinearLayout.LayoutParams queueLp = new LinearLayout.LayoutParams(-2, dp(44));
+        queueLp.leftMargin = dp(8);
+        actions.addView(queueButton, queueLp);
 
         footer.addView(actions);
         root.addView(footer);
         setContentView(root);
         updateActionButtons();
+        updateDownloadUi();
     }
 
     private Button styledButton(String text, int bgColor, int textColor, Runnable click) {
@@ -546,7 +583,6 @@ public final class BrowserActivity extends Activity {
 
     private void updateActionButtons() {
         int primary = catalog.primaryCount();
-        int total = catalog.count();
         if (pickMode) {
             pickButton.setText("선택 종료");
             pickButton.setBackground(pillDrawable(Color.rgb(225, 29, 72), Color.TRANSPARENT, dp(10)));
@@ -564,11 +600,9 @@ public final class BrowserActivity extends Activity {
             pickButton.setBackground(pillDrawable(Color.rgb(45, 51, 61), Color.TRANSPARENT, dp(10)));
             pickButton.setTextColor(Color.rgb(203, 213, 225));
         }
-        listButton.setText(total > 0 ? "목록 (" + primary + ")" : "목록");
     }
 
     private void togglePickMode() {
-        if (saver != null) { return; }
         if (protectedMedia) {
             new AlertDialog.Builder(this).setMessage("이 페이지에서 복사 방지 재생이 감지됐습니다.")
                     .setPositiveButton("닫기", null).show();
@@ -586,11 +620,11 @@ public final class BrowserActivity extends Activity {
         pickMode = enabled;
         updateActionButtons();
         if (enabled) {
-            if (saver == null) { status.setText("화면에서 하이라이트된 영상을 탭해 화질을 선택하세요."); }
+            if (!hasActiveDownload()) { status.setText("화면에서 하이라이트된 영상을 탭해 화질을 선택하세요."); }
             renderOverlay(true);
         } else {
             page.evaluateJavascript(PICKER_HIDE_JS, null);
-            if (saver == null && !currentPage.isEmpty()) {
+            if (!hasActiveDownload() && !currentPage.isEmpty()) {
                 status.setText("화면에서 선택을 눌러 추출할 영상을 고르세요.");
             }
         }
@@ -607,13 +641,9 @@ public final class BrowserActivity extends Activity {
             catch (NumberFormatException ignored) { }
             if (count == 0 && autoScroll) {
                 setPickMode(false);
-                if (catalog.count() > 0 || !frames.isEmpty()) {
-                    selectFromList();
-                } else {
-                    new AlertDialog.Builder(this)
-                            .setMessage("화면에서 아직 미디어를 찾지 못했습니다. 페이지에서 영상을 재생한 뒤 다시 눌러 주세요.")
-                            .setPositiveButton("닫기", null).show();
-                }
+                new AlertDialog.Builder(this)
+                        .setMessage("화면에서 아직 미디어를 찾지 못했습니다. 영상이 보이는 위치로 스크롤하거나 재생한 뒤 다시 눌러 주세요.")
+                        .setPositiveButton("닫기", null).show();
             }
         });
     }
@@ -640,40 +670,6 @@ public final class BrowserActivity extends Activity {
         else { page.loadUrl(target.toString(), java.util.Map.of("Referer", referer)); }
     }
 
-    private void selectFromList() {
-        if (saver != null) { return; }
-        setPickMode(false);
-        scan();
-        if (protectedMedia) {
-            new AlertDialog.Builder(this).setMessage("이 페이지에서 복사 방지 재생이 감지됐습니다.")
-                    .setPositiveButton("닫기", null).show();
-            return;
-        }
-        List<MediaCatalog.MediaItem> items = catalog.sortedItems();
-        if (items.isEmpty() && frames.isEmpty()) {
-            new AlertDialog.Builder(this).setMessage("아직 미디어 주소가 없습니다. 페이지에서 영상을 재생하고 다시 열어 주세요.")
-                    .setPositiveButton("닫기", null).show();
-            return;
-        }
-        List<String> labels = new ArrayList<>();
-        List<Runnable> actions = new ArrayList<>();
-        for (MediaCatalog.MediaItem item : items) {
-            labels.add(item.listLabel());
-            actions.add(() -> showQualityPicker(item));
-        }
-        for (Uri frame : frames) {
-            boolean alreadyCaptured = items.stream().anyMatch(it -> !it.isMainFrame && frame.toString().equals(it.referrer));
-            if (alreadyCaptured) { continue; }
-            labels.add("↗ 플레이어 프레임 열기 · " + frame.getHost());
-            actions.add(() -> openFrame(frame));
-        }
-        new AlertDialog.Builder(this)
-                .setTitle("감지된 미디어")
-                .setItems(labels.toArray(new String[0]), (dialog, index) -> actions.get(index).run())
-                .setNegativeButton("닫기", null)
-                .show();
-    }
-
     private void showQualityPicker(MediaCatalog.MediaItem item) {
         List<MediaCatalog.QualityOption> qualities = item.effectiveQualities();
         boolean single = qualities.size() == 1;
@@ -687,7 +683,8 @@ public final class BrowserActivity extends Activity {
                 .setTitle(title)
                 .setItems(labels, (dialog, index) -> {
                     MediaCatalog.QualityOption chosen = qualities.get(index);
-                    save(chosen.toMediaSource(item.observed), chosen.shortResolution());
+                    enqueueDownload(chosen.toMediaSource(item.observed), chosen.shortResolution(),
+                            chosen.durationSec > 0 ? chosen.durationSec : item.durationSec);
                 })
                 .setNegativeButton("취소", null)
                 .show();
@@ -699,10 +696,22 @@ public final class BrowserActivity extends Activity {
         }
     }
 
+    private static String normalizeAddressInput(String raw) {
+        if (raw == null) { return ""; }
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) { return ""; }
+        if (trimmed.startsWith("//")) { return "https:" + trimmed; }
+        if (trimmed.contains("://")) { return trimmed; }
+        if (trimmed.matches("^[a-zA-Z][a-zA-Z0-9+.-]*:(?!/|[0-9]+(?:/|$|\\?|#)).*")) {
+            return trimmed;
+        }
+        return "https://" + trimmed;
+    }
+
     private void open(String raw) {
-        Uri target = MediaSource.httpUri(raw);
+        Uri target = MediaSource.httpUri(normalizeAddressInput(raw));
         if (target == null) {
-            status.setText("HTTP 또는 HTTPS 주소를 입력해 주세요.");
+            status.setText("올바른 웹 주소를 입력해 주세요.");
             return;
         }
         setPickMode(false);
@@ -784,40 +793,398 @@ public final class BrowserActivity extends Activity {
         }
     }
 
-    private void save(MediaSource source, String qualityLabel) {
-        if (saver != null || protectedMedia) { return; }
-        setPickMode(false);
-        activeQualityLabel = qualityLabel == null ? "" : qualityLabel;
-        String prefix = activeQualityLabel.isEmpty() ? "" : "[" + activeQualityLabel + "] ";
-        status.setText(prefix + "미디어 서버에 연결 중…");
-        pickButton.setEnabled(false);
-        listButton.setEnabled(false);
-        cancelButton.setVisibility(View.VISIBLE);
-        lastProgress = 0;
-        saver = new MediaSaver(this, MEDIA_WORKER, new MediaSaver.Listener() {
-            @Override public void onProgress(long seconds) {
-                if (seconds - lastProgress < 2) { return; }
-                lastProgress = seconds;
-                handler.post(() -> {
-                    if (saver != null && !isDestroyed()) {
-                        status.setText(prefix + "저장 중 · " + MediaCatalog.formatDuration(seconds) + " 분량");
-                    }
-                });
+    private boolean hasActiveDownload() {
+        for (DownloadService.Job job : downloadJobs) {
+            if (job.state == DownloadService.JobState.RUNNING || job.state == DownloadService.JobState.QUEUED) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private DownloadService.Job activeDownload() {
+        for (DownloadService.Job job : downloadJobs) {
+            if (job.state == DownloadService.JobState.RUNNING) { return job; }
+        }
+        return null;
+    }
+
+    private void cancelActiveJob() {
+        DownloadService.Job running = activeDownload();
+        if (running != null) { DownloadService.cancelJob(this, running.id); }
+    }
+
+    private void updateDownloadUi() {
+        DownloadService.Job running = null;
+        int queued = 0;
+        DownloadService.Job lastFinished = null;
+        for (DownloadService.Job job : downloadJobs) {
+            if (job.state == DownloadService.JobState.RUNNING) {
+                running = job;
+            } else if (job.state == DownloadService.JobState.QUEUED) {
+                queued++;
+            } else {
+                lastFinished = job;
+            }
+        }
+
+        int activeAndQueued = (running != null ? 1 : 0) + queued;
+        if (downloadJobs.isEmpty()) {
+            queueButton.setVisibility(View.GONE);
+        } else {
+            queueButton.setVisibility(View.VISIBLE);
+            if (activeAndQueued > 0) {
+                queueButton.setText("대기열 " + activeAndQueued);
+                queueButton.setBackground(pillDrawable(Color.rgb(14, 116, 144), Color.TRANSPARENT, dp(10)));
+                queueButton.setTextColor(Color.WHITE);
+            } else {
+                queueButton.setText("기록 " + downloadJobs.size());
+                queueButton.setBackground(pillDrawable(Color.rgb(45, 51, 61), Color.TRANSPARENT, dp(10)));
+                queueButton.setTextColor(Color.rgb(226, 232, 240));
+            }
+        }
+
+        if (running != null) {
+            progressBar.setVisibility(View.VISIBLE);
+            if (running.percent >= 0) {
+                progressBar.setIndeterminate(false);
+                progressBar.setProgress(running.percent);
+            } else {
+                progressBar.setIndeterminate(true);
+            }
+            cancelButton.setVisibility(View.VISIBLE);
+            String prefix = running.qualityLabel.isEmpty() ? "" : "[" + running.qualityLabel + "] ";
+            String queueNote = queued > 0 ? " · 대기 " + queued : "";
+            status.setText(prefix + running.progressSummary() + queueNote);
+        } else {
+            progressBar.setVisibility(View.GONE);
+            cancelButton.setVisibility(View.GONE);
+            if (lastFinished != null && (lastFinished.state == DownloadService.JobState.DONE
+                    || lastFinished.state == DownloadService.JobState.FAILED
+                    || lastFinished.state == DownloadService.JobState.CANCELED)) {
+                status.setText(lastFinished.progressSummary());
+            }
+        }
+
+        if (queueDialog != null && queueDialog.isShowing() && queueListContainer != null) {
+            renderQueueDialogRows(downloadJobs);
+        }
+    }
+
+    private void showQueueDialog() {
+        List<DownloadService.Job> jobs = DownloadService.snapshotJobs();
+        if (jobs.isEmpty()) {
+            new AlertDialog.Builder(this)
+                    .setTitle("추출 대기열")
+                    .setMessage("등록된 추출 작업이 없습니다.")
+                    .setPositiveButton("닫기", null)
+                    .show();
+            return;
+        }
+        if (queueDialog != null && queueDialog.isShowing()) {
+            renderQueueDialogRows(jobs);
+            return;
+        }
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(Color.rgb(18, 19, 22));
+        scroll.setFillViewport(true);
+
+        LinearLayout container = new LinearLayout(this);
+        container.setOrientation(LinearLayout.VERTICAL);
+        container.setPadding(dp(12), dp(12), dp(12), dp(6));
+        scroll.addView(container, new ScrollView.LayoutParams(-1, -2));
+
+        queueListContainer = container;
+        boolean anyActive = hasActiveIn(jobs);
+
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+                .setTitle("추출 대기열")
+                .setView(scroll)
+                .setPositiveButton("닫기", null);
+        if (anyActive) {
+            builder.setNeutralButton("전체 취소", (dialog, which) -> DownloadService.cancelAll(this));
+        } else {
+            builder.setNeutralButton("기록 비우기", (dialog, which) -> DownloadService.clearFinished());
+        }
+        queueDialog = builder.create();
+        queueDialog.setOnDismissListener(d -> {
+            queueDialog = null;
+            queueListContainer = null;
+        });
+        renderQueueDialogRows(jobs);
+        queueDialog.show();
+    }
+
+    private static boolean hasActiveIn(List<DownloadService.Job> jobs) {
+        for (DownloadService.Job j : jobs) {
+            if (j.state == DownloadService.JobState.RUNNING || j.state == DownloadService.JobState.QUEUED) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void renderQueueDialogRows(List<DownloadService.Job> jobs) {
+        if (queueListContainer == null) { return; }
+        queueListContainer.removeAllViews();
+
+        List<DownloadService.Job> ordered = new ArrayList<>();
+        for (DownloadService.Job j : jobs) { if (j.state == DownloadService.JobState.RUNNING) { ordered.add(j); } }
+        for (DownloadService.Job j : jobs) { if (j.state == DownloadService.JobState.QUEUED) { ordered.add(j); } }
+        for (int i = jobs.size() - 1; i >= 0; i--) {
+            DownloadService.Job j = jobs.get(i);
+            if (j.state != DownloadService.JobState.RUNNING && j.state != DownloadService.JobState.QUEUED) {
+                ordered.add(j);
+            }
+        }
+
+        if (ordered.isEmpty()) {
+            TextView empty = new TextView(this);
+            empty.setText("등록된 추출 작업이 없습니다.");
+            empty.setTextColor(Color.rgb(148, 163, 184));
+            empty.setTextSize(13);
+            empty.setPadding(dp(8), dp(16), dp(8), dp(16));
+            empty.setGravity(Gravity.CENTER);
+            queueListContainer.addView(empty);
+            return;
+        }
+
+        int waitOrder = 0;
+        for (DownloadService.Job job : ordered) {
+            int cardBg;
+            int borderColor;
+            int badgeBg;
+            int badgeFg;
+            String badgeText;
+            String detailText;
+            int detailColor = Color.rgb(148, 163, 184);
+            boolean cancelable = false;
+
+            switch (job.state) {
+                case RUNNING -> {
+                    cardBg = Color.rgb(20, 32, 36);
+                    borderColor = Color.rgb(16, 185, 129);
+                    badgeBg = Color.rgb(16, 185, 129);
+                    badgeFg = Color.rgb(6, 19, 14);
+                    badgeText = "진행 중";
+                    detailText = job.progressSummary();
+                    detailColor = Color.rgb(167, 243, 208);
+                    cancelable = true;
+                }
+                case QUEUED -> {
+                    waitOrder++;
+                    cardBg = Color.rgb(24, 30, 42);
+                    borderColor = Color.rgb(56, 189, 248);
+                    badgeBg = Color.rgb(14, 116, 144);
+                    badgeFg = Color.WHITE;
+                    badgeText = "대기 #" + waitOrder;
+                    detailText = "앞선 추출이 끝나면 자동으로 시작됩니다.";
+                    cancelable = true;
+                }
+                case DONE -> {
+                    cardBg = Color.rgb(24, 30, 34);
+                    borderColor = Color.rgb(34, 84, 61);
+                    badgeBg = Color.rgb(22, 101, 52);
+                    badgeFg = Color.rgb(220, 252, 231);
+                    badgeText = "완료";
+                    detailText = job.filename == null ? "다운로드/WVdl" : "다운로드/WVdl/" + job.filename;
+                }
+                case FAILED -> {
+                    cardBg = Color.rgb(38, 22, 26);
+                    borderColor = Color.rgb(159, 18, 57);
+                    badgeBg = Color.rgb(159, 18, 57);
+                    badgeFg = Color.WHITE;
+                    badgeText = "실패";
+                    detailText = job.error == null ? "저장에 실패했습니다." : job.error;
+                    detailColor = Color.rgb(253, 164, 175);
+                }
+                default -> {
+                    cardBg = Color.rgb(28, 30, 36);
+                    borderColor = Color.rgb(63, 70, 82);
+                    badgeBg = Color.rgb(71, 85, 105);
+                    badgeFg = Color.rgb(226, 232, 240);
+                    badgeText = "취소됨";
+                    detailText = "사용자가 취소했습니다.";
+                }
             }
 
-            @Override public void onFinished(String name, String error) {
-                handler.post(() -> {
-                    if (isDestroyed()) { return; }
-                    saver = null;
-                    pickButton.setEnabled(true);
-                    listButton.setEnabled(true);
-                    cancelButton.setVisibility(View.GONE);
-                    status.setText(error == null ? prefix + "저장 완료 · " + name : error);
-                    if (BuildConfig.DEBUG) { Log.i(TAG, error == null ? "saved " + name : "save failed " + error); }
-                });
+            LinearLayout card = new LinearLayout(this);
+            card.setOrientation(LinearLayout.HORIZONTAL);
+            card.setGravity(Gravity.CENTER_VERTICAL);
+            card.setBackground(pillDrawable(cardBg, borderColor, dp(12)));
+            card.setPadding(dp(12), dp(10), dp(10), dp(10));
+            LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(-1, -2);
+            cardLp.bottomMargin = dp(10);
+
+            LinearLayout info = new LinearLayout(this);
+            info.setOrientation(LinearLayout.VERTICAL);
+
+            LinearLayout topRow = new LinearLayout(this);
+            topRow.setOrientation(LinearLayout.HORIZONTAL);
+            topRow.setGravity(Gravity.CENTER_VERTICAL);
+
+            TextView badge = new TextView(this);
+            badge.setText(badgeText);
+            badge.setTextSize(11);
+            badge.setTypeface(null, Typeface.BOLD);
+            badge.setTextColor(badgeFg);
+            badge.setBackground(pillDrawable(badgeBg, Color.TRANSPARENT, dp(999)));
+            badge.setPadding(dp(8), dp(2), dp(8), dp(2));
+            LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(-2, -2);
+            badgeLp.rightMargin = dp(8);
+            topRow.addView(badge, badgeLp);
+
+            TextView titleView = new TextView(this);
+            titleView.setText(job.displayTitle());
+            titleView.setTextSize(13.5f);
+            titleView.setTypeface(null, Typeface.BOLD);
+            titleView.setTextColor(Color.rgb(241, 245, 249));
+            titleView.setMaxLines(2);
+            titleView.setEllipsize(TextUtils.TruncateAt.END);
+            topRow.addView(titleView, new LinearLayout.LayoutParams(0, -2, 1));
+
+            info.addView(topRow, new LinearLayout.LayoutParams(-1, -2));
+
+            if (job.state == DownloadService.JobState.RUNNING) {
+                ProgressBar rowProgress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+                rowProgress.setMax(100);
+                rowProgress.setProgressTintList(ColorStateList.valueOf(Color.rgb(16, 185, 129)));
+                rowProgress.setProgressBackgroundTintList(ColorStateList.valueOf(Color.rgb(45, 55, 65)));
+                if (job.percent >= 0) {
+                    rowProgress.setIndeterminate(false);
+                    rowProgress.setProgress(job.percent);
+                } else {
+                    rowProgress.setIndeterminate(true);
+                }
+                LinearLayout.LayoutParams rpbLp = new LinearLayout.LayoutParams(-1, dp(4));
+                rpbLp.topMargin = dp(6);
+                info.addView(rowProgress, rpbLp);
             }
-        });
-        saver.save(source, page.getSettings().getUserAgentString(), capture.snapshot());
+
+            TextView detailView = new TextView(this);
+            detailView.setText(detailText);
+            detailView.setTextSize(12);
+            detailView.setTextColor(detailColor);
+            detailView.setMaxLines(2);
+            detailView.setEllipsize(TextUtils.TruncateAt.END);
+            LinearLayout.LayoutParams detailLp = new LinearLayout.LayoutParams(-1, -2);
+            detailLp.topMargin = dp(5);
+            info.addView(detailView, detailLp);
+
+            card.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
+
+            if (cancelable) {
+                int btnBg = job.state == DownloadService.JobState.RUNNING
+                        ? Color.rgb(185, 28, 28) : Color.rgb(127, 29, 29);
+                int jobId = job.id;
+                Button rowCancel = styledButton("취소", btnBg, Color.WHITE,
+                        () -> DownloadService.cancelJob(this, jobId));
+                rowCancel.setTextSize(12);
+                rowCancel.setTypeface(null, Typeface.BOLD);
+                rowCancel.setPadding(dp(12), 0, dp(12), 0);
+                LinearLayout.LayoutParams rcLp = new LinearLayout.LayoutParams(-2, dp(34));
+                rcLp.leftMargin = dp(10);
+                card.addView(rowCancel, rcLp);
+            }
+
+            queueListContainer.addView(card, cardLp);
+        }
+    }
+
+    private void ensureNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIFICATIONS);
+        }
+    }
+
+    private void enqueueDownload(MediaSource source, String qualityLabel, double durationSec) {
+        if (protectedMedia) { return; }
+        setPickMode(false);
+        ensureNotificationPermission();
+        List<MediaCapture.KeyPoint> missing = capture.missingRotatingKeys(source.uri(), source.selectedVariant());
+        if (!missing.isEmpty()) {
+            JavaScriptReplyProxy proxy = capture.findReplyProxy(source.uri(), source.selectedVariant(), source.referrer());
+            if (proxy != null) {
+                prepareKeysAndEnqueue(source, qualityLabel, durationSec, missing, proxy, pageGeneration);
+                return;
+            }
+        }
+        enqueueDownloadNow(source, qualityLabel, durationSec);
+    }
+
+    private void prepareKeysAndEnqueue(MediaSource source, String qualityLabel, double durationSec,
+                                       List<MediaCapture.KeyPoint> missing, JavaScriptReplyProxy proxy, int generation) {
+        final int totalMissing = missing.size();
+        final int[] index = {0};
+        final int[] stepTicks = {0};
+        final boolean[] seekSent = {false};
+
+        Runnable step = new Runnable() {
+            @Override public void run() {
+                if (isDestroyed() || generation != pageGeneration) {
+                    try { proxy.postMessage("{\"type\":\"restoreSeek\"}"); } catch (RuntimeException ignored) { }
+                    return;
+                }
+                while (index[0] < totalMissing && capture.hasExactKey(missing.get(index[0]).uri)) {
+                    index[0]++;
+                    stepTicks[0] = 0;
+                    seekSent[0] = false;
+                }
+                if (index[0] >= totalMissing) {
+                    try { proxy.postMessage("{\"type\":\"restoreSeek\"}"); } catch (RuntimeException ignored) { }
+                    enqueueDownloadNow(source, qualityLabel, durationSec);
+                    return;
+                }
+                MediaCapture.KeyPoint kp = missing.get(index[0]);
+                if (!seekSent[0]) {
+                    seekSent[0] = true;
+                    stepTicks[0] = 0;
+                    if (!hasActiveDownload()) {
+                        status.setText("구간 암호화 키 준비 중… (" + (index[0] + 1) + "/" + totalMissing + ")");
+                    }
+                    try {
+                        proxy.postMessage(String.format(Locale.ROOT, "{\"type\":\"seekKey\",\"time\":%.2f}", kp.seekSec));
+                    } catch (RuntimeException failed) {
+                        enqueueDownloadNow(source, qualityLabel, durationSec);
+                        return;
+                    }
+                    handler.postDelayed(this, 180L);
+                    return;
+                }
+                stepTicks[0]++;
+                if (stepTicks[0] == 12) {
+                    try {
+                        proxy.postMessage(String.format(Locale.ROOT, "{\"type\":\"seekKey\",\"time\":%.2f}", kp.seekSec + 2.0));
+                    } catch (RuntimeException ignored) { }
+                }
+                if (stepTicks[0] >= 26) {
+                    index[0]++;
+                    stepTicks[0] = 0;
+                    seekSent[0] = false;
+                    handler.post(this);
+                    return;
+                }
+                handler.postDelayed(this, 180L);
+            }
+        };
+        handler.post(step);
+    }
+
+    private void enqueueDownloadNow(MediaSource source, String qualityLabel, double durationSec) {
+        boolean wasRunning = hasActiveDownload();
+        DownloadService.Job job = DownloadService.enqueue(
+                this,
+                page.getTitle(),
+                qualityLabel,
+                source,
+                page.getSettings().getUserAgentString(),
+                capture.snapshot(),
+                durationSec);
+        if (wasRunning) {
+            status.setText("대기열에 추가됨 · " + job.displayTitle());
+        }
     }
 
     private static boolean sameSite(Uri first, Uri second) {
@@ -833,7 +1200,7 @@ public final class BrowserActivity extends Activity {
     private final class SafeChromeClient extends WebChromeClient {
         @Override public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture, android.os.Message resultMsg) {
             if (BuildConfig.DEBUG) { Log.i(TAG, "blocked popup window"); }
-            if (saver == null) { status.setText("새 창 광고 팝업을 차단했습니다."); }
+            if (!hasActiveDownload()) { status.setText("새 창 광고 팝업을 차단했습니다."); }
             return false;
         }
 
@@ -866,7 +1233,7 @@ public final class BrowserActivity extends Activity {
             if (!isHttp) {
                 if (!request.isForMainFrame() && ("about".equals(scheme) || "blob".equals(scheme))) { return false; }
                 if (BuildConfig.DEBUG) { Log.i(TAG, "blocked non-http scheme=" + scheme); }
-                if (saver == null) { status.setText("외부 앱 이동을 차단했습니다."); }
+                if (!hasActiveDownload()) { status.setText("외부 앱 이동을 차단했습니다."); }
                 return true;
             }
             if (!request.isForMainFrame()) { return false; }
@@ -876,7 +1243,7 @@ public final class BrowserActivity extends Activity {
             if (previous == null || sameSite(previous, target)) { return false; }
             if (allowInitialRedirect && request.isRedirect()) { return false; }
             if (BuildConfig.DEBUG) { Log.i(TAG, "blocked cross-site nav " + target.getHost() + " redirect=" + request.isRedirect()); }
-            if (saver == null) { status.setText("외부 이동 차단 · " + target.getHost()); }
+            if (!hasActiveDownload()) { status.setText("외부 이동 차단 · " + target.getHost()); }
             return true;
         }
 
@@ -889,7 +1256,7 @@ public final class BrowserActivity extends Activity {
             frames.clear();
             protectedMedia = false;
             updateActionButtons();
-            if (saver == null) { status.setText("페이지 여는 중…"); }
+            if (!hasActiveDownload()) { status.setText("페이지 여는 중…"); }
         }
 
         @Override public void doUpdateVisitedHistory(WebView view, String url, boolean reload) {
@@ -901,7 +1268,7 @@ public final class BrowserActivity extends Activity {
             allowInitialRedirect = false;
             if (MediaSource.httpUri(url) != null) {
                 address.setText(url);
-                if (saver == null && "페이지 여는 중…".contentEquals(status.getText())) {
+                if (!hasActiveDownload() && "페이지 여는 중…".contentEquals(status.getText())) {
                     status.setText("화면에서 선택을 눌러 추출할 영상을 고르세요.");
                 }
             }
@@ -934,14 +1301,14 @@ public final class BrowserActivity extends Activity {
         }
 
         @Override public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
-            if (request.isForMainFrame() && saver == null) {
+            if (request.isForMainFrame() && !hasActiveDownload()) {
                 status.setText("페이지 연결 실패 · " + error.getDescription());
                 if (BuildConfig.DEBUG) { Log.i(TAG, "page failed " + request.getUrl().getHost() + " " + error.getDescription()); }
             }
         }
 
         @Override public void onReceivedHttpError(WebView view, WebResourceRequest request, WebResourceResponse error) {
-            if (request.isForMainFrame() && saver == null) {
+            if (request.isForMainFrame() && !hasActiveDownload()) {
                 status.setText("페이지 서버 응답 · HTTP " + error.getStatusCode());
             }
             if (BuildConfig.DEBUG && (request.isForMainFrame() || !MediaSource.kind(request.getUrl(), null).isEmpty())) {

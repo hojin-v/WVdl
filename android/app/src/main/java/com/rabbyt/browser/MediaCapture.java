@@ -4,19 +4,40 @@ import android.net.Uri;
 import android.util.Base64;
 import android.util.Log;
 
+import androidx.webkit.JavaScriptReplyProxy;
+
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.net.URI;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 final class MediaCapture {
     static final String BRIDGE_NAME = "rabbytBridge";
     private static final String TAG = "RabbYTBrowser";
     private static final int MAX_PLAYLISTS = 40;
-    private static final int MAX_KEYS = 80;
+    private static final int MAX_KEYS = 200;
+    private static final Pattern KEY_URI_PATTERN = Pattern.compile("\\bURI=\"([^\"]+)\"");
+    private static final Pattern EXTINF_PATTERN = Pattern.compile("^#EXTINF:([0-9.]+)", Pattern.CASE_INSENSITIVE);
+
+    static final class KeyPoint {
+        final String uri;
+        final double seekSec;
+
+        KeyPoint(String uri, double seekSec) {
+            this.uri = uri;
+            this.seekSec = seekSec;
+        }
+    }
 
     static final String DOCUMENT_START_SCRIPT = """
             (() => {
@@ -63,12 +84,52 @@ final class MediaCapture {
                     if (!bytes || bytes.length !== 16) return;
                     const key = toB64(bytes);
                     const iv = ivData ? toHex(ivData) : '';
-                    const sig = source + '|' + (url || '') + '|' + iv + '|' + key;
+                    const sig = url ? (source + '|' + url + '|' + key) : (source + '||' + iv + '|' + key);
                     if (seenKeys.has(sig)) return;
-                    if (seenKeys.size > 120) seenKeys.clear();
+                    if (seenKeys.size > 240) seenKeys.clear();
                     seenKeys.add(sig);
                     post({ type: 'key', url: url || '', key, iv, source });
                 };
+                try {
+                    if (window.rabbytBridge && typeof window.rabbytBridge.addEventListener === 'function') {
+                        let savedSeek = null;
+                        const findVideo = () => {
+                            const vids = Array.from(document.querySelectorAll('video'));
+                            if (!vids.length) return null;
+                            vids.sort((a, b) => ((b.duration || 0) - (a.duration || 0)) || ((b.videoHeight || 0) - (a.videoHeight || 0)));
+                            return vids[0];
+                        };
+                        window.rabbytBridge.addEventListener('message', (ev) => {
+                            try {
+                                const cmd = JSON.parse(ev.data);
+                                const v = findVideo();
+                                if (!v) return;
+                                if (cmd.type === 'seekKey') {
+                                    if (!savedSeek) {
+                                        savedSeek = { time: v.currentTime || 0, paused: v.paused, muted: v.muted };
+                                        v.muted = true;
+                                    }
+                                    const target = Number(cmd.time);
+                                    if (isFinite(target) && target >= 0) {
+                                        v.currentTime = target;
+                                        if (v.paused) {
+                                            const p = v.play();
+                                            if (p && typeof p.catch === 'function') p.catch(() => {});
+                                        }
+                                    }
+                                } else if (cmd.type === 'restoreSeek') {
+                                    if (savedSeek) {
+                                        const st = savedSeek;
+                                        savedSeek = null;
+                                        try { v.currentTime = st.time; } catch (_) {}
+                                        try { v.muted = st.muted; } catch (_) {}
+                                        if (st.paused) { try { v.pause(); } catch (_) {} }
+                                    }
+                                }
+                            } catch (_) {}
+                        });
+                    }
+                } catch (_) {}
                 const isMainFrame = (() => {
                     try { return window === window.top; } catch (_) { return false; }
                 })();
@@ -270,7 +331,7 @@ final class MediaCapture {
             return uri == null ? null : playlists.get(uri.toString());
         }
 
-        byte[] findKey(Uri keyUri, String ivHex) {
+        byte[] findKey(Uri keyUri, String ivHex, boolean allowFallback) {
             if (keyUri != null) {
                 byte[] exact = keysByUri.get(keyUri.toString());
                 if (exact != null) { return exact; }
@@ -280,6 +341,7 @@ final class MediaCapture {
                 byte[] byIv = keysByIv.get(normalizedIv);
                 if (byIv != null) { return byIv; }
             }
+            if (!allowFallback) { return null; }
             if (keyUri != null) {
                 String pathKey = originAndPath(keyUri);
                 byte[] byPath = keysByPath.get(pathKey);
@@ -293,6 +355,11 @@ final class MediaCapture {
     private final Map<String, byte[]> keysByUri = new LinkedHashMap<>();
     private final Map<String, byte[]> keysByIv = new LinkedHashMap<>();
     private final Map<String, byte[]> keysByPath = new LinkedHashMap<>();
+    private final Set<String> directHttpKeyPaths = new HashSet<>();
+    private final Set<String> clientDecryptedKeyPaths = new HashSet<>();
+    private final Map<String, JavaScriptReplyProxy> playlistProxies = new HashMap<>();
+    private final Map<String, JavaScriptReplyProxy> frameProxies = new HashMap<>();
+    private JavaScriptReplyProxy lastKeyProxy;
     private byte[] fallbackKey;
     private boolean multipleFallbackKeys;
 
@@ -301,11 +368,16 @@ final class MediaCapture {
         keysByUri.clear();
         keysByIv.clear();
         keysByPath.clear();
+        directHttpKeyPaths.clear();
+        clientDecryptedKeyPaths.clear();
+        playlistProxies.clear();
+        frameProxies.clear();
+        lastKeyProxy = null;
         fallbackKey = null;
         multipleFallbackKeys = false;
     }
 
-    void handleMessage(String rawJson, Listener listener) {
+    void handleMessage(String rawJson, JavaScriptReplyProxy replyProxy, Listener listener) {
         if (rawJson == null || rawJson.isEmpty()) { return; }
         try {
             JSONObject data = new JSONObject(rawJson);
@@ -322,6 +394,12 @@ final class MediaCapture {
                         playlists.remove(playlists.keySet().iterator().next());
                     }
                     playlists.put(uri.toString(), new Playlist(body, contentType, kind));
+                    if (replyProxy != null) {
+                        playlistProxies.put(uri.toString(), replyProxy);
+                        if (referrer != null && !referrer.isEmpty()) {
+                            frameProxies.put(referrer, replyProxy);
+                        }
+                    }
                 }
                 if (BuildConfig.DEBUG) {
                     Log.i(TAG, "captured playlist " + uri.getHost() + " " + kind + " bytes=" + body.length());
@@ -331,9 +409,13 @@ final class MediaCapture {
                     listener.onPlaylistCaptured(uri.toString(), kind, mime, referrer, data.optBoolean("isMainFrame", true), body);
                 }
             } else if ("videoInfo".equals(type)) {
+                String frameUrl = data.optString("frameUrl");
+                if (replyProxy != null && !frameUrl.isEmpty()) {
+                    synchronized (this) { frameProxies.put(frameUrl, replyProxy); }
+                }
                 if (listener != null) {
                     listener.onVideoInfo(
-                            data.optString("frameUrl"),
+                            frameUrl,
                             data.optBoolean("isMainFrame", true),
                             data.optInt("width", 0),
                             data.optInt("height", 0),
@@ -359,13 +441,20 @@ final class MediaCapture {
                 String source = data.optString("source");
                 synchronized (this) {
                     if (uri != null) {
+                        String path = originAndPath(uri);
                         putBounded(keysByUri, uri.toString(), bytes, MAX_KEYS);
-                        putBounded(keysByPath, originAndPath(uri), bytes, MAX_KEYS);
+                        putBounded(keysByPath, path, bytes, MAX_KEYS);
+                        if ("xhr".equals(source) || "fetch".equals(source)) {
+                            directHttpKeyPaths.add(path);
+                        } else if ("worker".equals(source) || "subtle".equals(source)) {
+                            clientDecryptedKeyPaths.add(path);
+                        }
                     }
                     if (!iv.isEmpty()) {
                         putBounded(keysByIv, iv, bytes, MAX_KEYS);
                     }
                     if ("worker".equals(source) || "subtle".equals(source)) {
+                        if (replyProxy != null) { lastKeyProxy = replyProxy; }
                         if (fallbackKey == null) {
                             fallbackKey = bytes;
                         } else if (!java.util.Arrays.equals(fallbackKey, bytes)) {
@@ -381,6 +470,102 @@ final class MediaCapture {
         } catch (JSONException ignored) {
             // Ignore malformed messages from untrusted page scripts.
         }
+    }
+
+    synchronized boolean hasExactKey(String uri) {
+        return uri != null && keysByUri.containsKey(uri);
+    }
+
+    synchronized List<KeyPoint> missingRotatingKeys(Uri targetUri, String selectedVariant) {
+        Uri playlistUri = (selectedVariant != null && !selectedVariant.isEmpty())
+                ? MediaSource.httpUri(selectedVariant) : targetUri;
+        if (playlistUri == null) { playlistUri = targetUri; }
+        Playlist captured = playlistUri == null ? null : playlists.get(playlistUri.toString());
+        if (captured == null && targetUri != null) {
+            playlistUri = targetUri;
+            captured = playlists.get(targetUri.toString());
+        }
+        if (captured == null || !"HLS".equals(captured.kind())) { return List.of(); }
+
+        List<KeyPoint> schedule = extractHlsKeySchedule(playlistUri, captured.body());
+        if (schedule.size() <= 1) { return List.of(); }
+
+        boolean anyDirectHttp = false;
+        boolean anyClientDecrypted = false;
+        List<KeyPoint> missing = new ArrayList<>();
+        for (KeyPoint kp : schedule) {
+            Uri ku = MediaSource.httpUri(kp.uri);
+            if (ku != null) {
+                String path = originAndPath(ku);
+                if (directHttpKeyPaths.contains(path)) { anyDirectHttp = true; }
+                if (clientDecryptedKeyPaths.contains(path)) { anyClientDecrypted = true; }
+            }
+            if (!keysByUri.containsKey(kp.uri)) {
+                missing.add(kp);
+            }
+        }
+        if (missing.isEmpty()) { return List.of(); }
+        if (anyDirectHttp && !anyClientDecrypted) { return List.of(); }
+        if (!anyClientDecrypted) { return List.of(); }
+        return missing;
+    }
+
+    synchronized JavaScriptReplyProxy findReplyProxy(Uri playlistUri, String selectedVariant, String referrer) {
+        if (selectedVariant != null && !selectedVariant.isEmpty()) {
+            JavaScriptReplyProxy p = playlistProxies.get(selectedVariant);
+            if (p != null) { return p; }
+        }
+        if (playlistUri != null) {
+            JavaScriptReplyProxy p = playlistProxies.get(playlistUri.toString());
+            if (p != null) { return p; }
+        }
+        if (referrer != null && !referrer.isEmpty()) {
+            JavaScriptReplyProxy p = frameProxies.get(referrer);
+            if (p != null) { return p; }
+        }
+        return lastKeyProxy;
+    }
+
+    static List<KeyPoint> extractHlsKeySchedule(Uri playlistUri, String body) {
+        if (playlistUri == null || body == null || !body.contains("#EXT-X-KEY:")) { return List.of(); }
+        Map<String, Double> seen = new LinkedHashMap<>();
+        double elapsed = 0.0;
+        String pendingUri = null;
+        for (String rawLine : body.split("\\R")) {
+            String line = rawLine.trim();
+            if (line.startsWith("#EXT-X-KEY:")) {
+                String upper = line.toUpperCase(Locale.ROOT);
+                if (upper.contains("METHOD=NONE")) {
+                    pendingUri = null;
+                    continue;
+                }
+                Matcher m = KEY_URI_PATTERN.matcher(line);
+                if (m.find()) {
+                    try {
+                        Uri resolved = MediaSource.httpUri(URI.create(playlistUri.toString()).resolve(m.group(1).trim()).toString());
+                        if (resolved != null) { pendingUri = resolved.toString(); }
+                    } catch (IllegalArgumentException ignored) { }
+                }
+            } else if (line.startsWith("#EXTINF:")) {
+                Matcher dm = EXTINF_PATTERN.matcher(line);
+                double dur = 0.0;
+                if (dm.find()) {
+                    try { dur = Double.parseDouble(dm.group(1)); } catch (NumberFormatException ignored) { }
+                }
+                if (pendingUri != null) {
+                    if (!seen.containsKey(pendingUri)) {
+                        seen.put(pendingUri, elapsed + Math.min(0.5, dur * 0.25));
+                    }
+                    pendingUri = null;
+                }
+                elapsed += dur;
+            }
+        }
+        List<KeyPoint> out = new ArrayList<>(seen.size());
+        for (Map.Entry<String, Double> entry : seen.entrySet()) {
+            out.add(new KeyPoint(entry.getKey(), entry.getValue()));
+        }
+        return out;
     }
 
     synchronized Snapshot snapshot() {

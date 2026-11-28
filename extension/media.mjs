@@ -22,7 +22,7 @@ export function mediaType(url, contentType = "", resourceType = "") {
   if (mime === "text/html" || mime === "application/xhtml+xml" || mime.startsWith("image/")) return null;
   if (extension === "m3u8" || extension === "m3u" || /mpegurl$/.test(mime)) return "HLS";
   if (extension === "mpd" || mime === "application/dash+xml") return "DASH";
-  if (["ts", "m4s", "cmfv", "cmfa"].includes(extension) || mime === "video/mp2t") return null;
+  if (["ts", "m4s", "cmfv", "cmfa", "gif", "png", "jpg", "jpeg", "webp", "svg", "ico"].includes(extension) || mime === "video/mp2t") return null;
   if (["xmlhttprequest", "other"].includes(resourceType) && ["mp4", "m4a"].includes(extension)
       && /(?:^|[/_-])(?:init|segment|chunk|frag)(?:[/_.-]|\d|$)/i.test(url.pathname)) return null;
   if (Object.hasOwn(FILE_TYPES, extension)) return FILE_TYPES[extension];
@@ -111,6 +111,36 @@ export function parseMediaDuration(body) {
     if (m) total += Number(m[1]) || 0;
   }
   return total;
+}
+
+export function parseHlsKeySchedule(playlistHref, body) {
+  if (!playlistHref || !body || !body.includes("#EXT-X-KEY:")) return [];
+  const seen = new Map();
+  let elapsed = 0;
+  let pendingUri = "";
+  for (const rawLine of body.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line.startsWith("#EXT-X-KEY:")) {
+      if (/METHOD=NONE/i.test(line)) {
+        pendingUri = "";
+        continue;
+      }
+      const m = line.match(/\bURI="([^"]+)"/);
+      if (m) {
+        const resolved = mediaUrl(m[1].trim(), playlistHref);
+        if (resolved) pendingUri = resolved.href;
+      }
+    } else if (line.startsWith("#EXTINF:")) {
+      const dm = line.match(/^#EXTINF:([0-9.]+)/i);
+      const dur = dm ? (Number(dm[1]) || 0) : 0;
+      if (pendingUri) {
+        if (!seen.has(pendingUri)) seen.set(pendingUri, elapsed + Math.min(0.5, dur * 0.25));
+        pendingUri = "";
+      }
+      elapsed += dur;
+    }
+  }
+  return Array.from(seen.entries()).map(([uri, seekSec]) => ({ uri, seekSec }));
 }
 
 export function formatDuration(seconds) {

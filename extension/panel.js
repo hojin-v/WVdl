@@ -5,14 +5,42 @@ const pickBtn = document.querySelector("#pick");
 const scanBtn = document.querySelector("#scan");
 const guardToggle = document.querySelector("#guard");
 const message = document.querySelector("#message");
+const queueSection = document.querySelector("#queueSection");
+const queueTitle = document.querySelector("#queueTitle");
+const queueAction = document.querySelector("#queueAction");
+const queueList = document.querySelector("#queueList");
 const results = document.querySelector("#results");
 
 let tab = null;
 let data = null;
+let queue = [];
 let status = "";
-let saving = false;
 let expandedId = "";
 let revision = 0;
+
+function formatEta(seconds) {
+  if (seconds < 60) return `약 ${seconds}초 남음`;
+  const mins = Math.floor(seconds / 60);
+  const secs = seconds % 60;
+  if (mins < 60) return secs === 0 ? `약 ${mins}분 남음` : `약 ${mins}분 ${secs}초 남음`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins === 0 ? `약 ${hours}시간 남음` : `약 ${hours}시간 ${remMins}분 남음`;
+}
+
+function jobSummary(job) {
+  if (job.state === "queued") return "대기 중";
+  if (job.state === "done") return job.filename ? `저장 완료 · ${job.filename}` : "저장 완료";
+  if (job.state === "failed") return job.error || "저장 실패";
+  if (job.state === "canceled") return "취소됨";
+  if (job.percent >= 0) {
+    const eta = job.etaSec > 0 ? formatEta(job.etaSec) : "남은 시간 계산 중";
+    const span = job.totalSec > 0 ? ` · ${formatDuration(job.processedSec)} / ${formatDuration(job.totalSec)}` : "";
+    return `${job.percent}% · ${eta}${span}`;
+  }
+  if (job.processedSec > 0) return `저장 중 · ${formatDuration(job.processedSec)} 분량`;
+  return "미디어 서버에 연결 중…";
+}
 
 function qualityTitle(q, isBest, single) {
   const res = q.height > 0 ? `${q.height}p${q.width > 0 ? ` (${q.width}×${q.height})` : ""}` : q.kind;
@@ -33,18 +61,80 @@ function qualityDetails(q, single) {
   return parts.join(" · ");
 }
 
+function renderQueue() {
+  if (!queue.length) {
+    queueSection.hidden = true;
+    return;
+  }
+  queueSection.hidden = false;
+  const ordered = [
+    ...queue.filter((j) => j.state === "running"),
+    ...queue.filter((j) => j.state === "queued"),
+    ...queue.filter((j) => j.state !== "running" && j.state !== "queued").reverse(),
+  ];
+  const activeCount = queue.filter((j) => j.state === "running" || j.state === "queued").length;
+  queueTitle.textContent = activeCount > 0 ? `추출 대기열 (${activeCount}건 진행/대기)` : `최근 추출 기록 (${ordered.length})`;
+  queueAction.textContent = activeCount > 0 ? "전체 취소" : "기록 비우기";
+  queueAction.className = activeCount > 0 ? "mini-btn danger" : "mini-btn";
+  queueAction.onclick = () => sendGlobal(activeCount > 0 ? "cancelAll" : "clearFinished").catch(() => {});
+
+  queueList.replaceChildren();
+  let waitIdx = 0;
+  for (const job of ordered) {
+    const item = document.createElement("div");
+    item.className = "queue-item";
+    const row = document.createElement("div");
+    row.className = "queue-row";
+    const left = document.createElement("div");
+    const t = document.createElement("div");
+    t.className = "queue-title";
+    const badge = job.state === "running" ? "▶ "
+      : job.state === "queued" ? `⏳ 대기 #${++waitIdx} · `
+      : job.state === "done" ? "✓ "
+      : job.state === "failed" ? "✕ "
+      : "⊘ ";
+    t.textContent = `${badge}${job.qualityLabel ? "[" + job.qualityLabel + "] " : ""}${job.title}`;
+    const sub = document.createElement("div");
+    sub.className = "queue-sub";
+    sub.textContent = jobSummary(job);
+    left.append(t, sub);
+    row.append(left);
+
+    if (job.state === "running" || job.state === "queued") {
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "mini-btn danger";
+      cancelBtn.textContent = "취소";
+      cancelBtn.addEventListener("click", () => sendGlobal("cancelJob", { jobId: job.id }).catch(() => {}));
+      row.append(cancelBtn);
+    }
+
+    item.append(row);
+    if (job.state === "running") {
+      const track = document.createElement("div");
+      track.className = "progress-track";
+      const fill = document.createElement("div");
+      fill.className = "progress-fill";
+      fill.style.width = `${job.percent >= 0 ? Math.min(100, job.percent) : 15}%`;
+      track.append(fill);
+      item.append(track);
+    }
+    queueList.append(item);
+  }
+}
+
 function render() {
   const isHttp = Boolean(tab && /^https?:\/\//.test(tab.url || ""));
   tabLabel.textContent = tab?.title || "";
   guardToggle.checked = Boolean(data?.guardEnabled);
   guardToggle.disabled = !isHttp;
-  scanBtn.disabled = !isHttp || saving;
+  scanBtn.disabled = !isHttp;
 
   const items = data?.items || [];
   const primaryCount = items.filter((it) => !it.likelyAd).length;
   const displayCount = primaryCount > 0 ? primaryCount : items.length;
 
-  pickBtn.disabled = !isHttp || saving;
+  pickBtn.disabled = !isHttp;
   pickBtn.classList.remove("ready", "active");
   if (data?.pickMode) {
     pickBtn.textContent = "선택 종료";
@@ -64,8 +154,10 @@ function render() {
     : data?.pickMode
       ? "웹페이지에서 하이라이트된 영상을 클릭해 화질을 선택하세요."
       : items.length
-        ? "화면에서 선택하거나 아래 카드에서 원하는 화질을 골라 저장하세요."
+        ? "화면에서 선택하거나 아래 카드에서 화질을 골라 대기열에 추가하세요."
         : "페이지에서 영상을 재생하면 자동으로 감지됩니다.");
+
+  renderQueue();
 
   results.replaceChildren();
   for (const item of items) {
@@ -129,8 +221,8 @@ function render() {
         btn.type = "button";
         btn.className = "q-save";
         btn.textContent = "저장";
-        btn.disabled = saving || Boolean(data?.protected);
-        btn.addEventListener("click", () => saveOption(q));
+        btn.disabled = Boolean(data?.protected);
+        btn.addEventListener("click", () => enqueueOption(q));
 
         row.append(info, btn);
         qBox.append(row);
@@ -150,27 +242,28 @@ async function send(command, extra = {}) {
   return reply.value;
 }
 
-async function saveOption(option) {
-  saving = true;
-  const label = option.height > 0 ? `${option.height}p` : (option.kind || "미디어");
-  status = `[${label}] 저장 중입니다…`;
-  render();
+async function sendGlobal(command, extra = {}) {
+  const reply = await chrome.runtime.sendMessage({ command, ...extra });
+  if (!reply?.ok) throw new Error(reply?.error || "요청을 완료하지 못했습니다.");
+  return reply.value;
+}
+
+async function enqueueOption(option) {
   try {
-    const filename = await send("save", { option });
-    status = `[${label}] 저장 완료 · ${filename}`;
+    const res = await send("save", { option });
+    const label = option.height > 0 ? `${option.height}p` : (option.kind || "미디어");
+    status = res?.queued ? `[${label}] 대기열에 추가했습니다.` : `[${label}] 추출을 시작했습니다.`;
   } catch (err) {
     status = err.message;
-  } finally {
-    saving = false;
-    await refresh();
   }
+  await refresh();
 }
 
 async function refresh() {
   const req = ++revision;
   const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
   const key = `tab:${active?.id}`;
-  const stored = await chrome.storage.session.get(key);
+  const stored = await chrome.storage.session.get([key, "queue"]);
   if (req !== revision) return;
   if (tab?.id !== active?.id) {
     status = "";
@@ -178,6 +271,7 @@ async function refresh() {
   }
   tab = active || null;
   data = stored[key] || null;
+  queue = stored.queue || [];
   render();
 }
 

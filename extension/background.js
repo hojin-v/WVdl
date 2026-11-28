@@ -8,6 +8,7 @@ import {
   normalizeIv,
   originAndPath,
   overlayBadge,
+  parseHlsKeySchedule,
   sortCatalog,
   upsertPlaylistItem,
 } from "./media.mjs";
@@ -15,10 +16,13 @@ import {
 const HOST = "com.wvdl.host";
 const FILTER = { urls: ["http://*/*", "https://*/*"] };
 const MAX_PLAYLISTS = 40;
-const MAX_KEYS = 80;
+const MAX_KEYS = 200;
 
 const tabs = new Map();
-const activeJobs = new Set();
+const downloadQueue = [];
+let nextJobId = 1;
+let activeJob = null;
+let activePort = null;
 const requestReferrers = new Map();
 const redirects = new Map();
 const session = chrome.storage.session;
@@ -31,7 +35,15 @@ function emptyState(page = "") {
     page,
     items: [],
     playlists: new Map(),
-    keys: { by_uri: {}, by_iv: {}, by_path: {}, fallback: "", multipleFallback: false },
+    keys: {
+      by_uri: {},
+      by_iv: {},
+      by_path: {},
+      fallback: "",
+      multipleFallback: false,
+      directPaths: new Set(),
+      clientPaths: new Set(),
+    },
     videoMetas: [],
     protected: false,
     guardEnabled: false,
@@ -161,8 +173,11 @@ function recordKey(st, { url = "", key = "", iv = "", source = "" }) {
   };
   const parsed = mediaUrl(url);
   if (parsed) {
+    const path = originAndPath(parsed.href);
     putBounded(st.keys.by_uri, parsed.href, key);
-    putBounded(st.keys.by_path, originAndPath(parsed.href), key);
+    putBounded(st.keys.by_path, path, key);
+    if (source === "xhr" || source === "fetch") st.keys.directPaths.add(path);
+    else if (source === "worker" || source === "subtle") st.keys.clientPaths.add(path);
   }
   const normIv = normalizeIv(iv);
   if (normIv) putBounded(st.keys.by_iv, normIv, key);
@@ -174,7 +189,6 @@ function recordKey(st, { url = "", key = "", iv = "", source = "" }) {
 
 chrome.tabs.onRemoved.addListener((id) => {
   tabs.delete(id);
-  activeJobs.delete(id);
   session.remove(keyFor(id)).catch(() => {});
 });
 
@@ -306,71 +320,267 @@ async function scan(id) {
   return st.items.length;
 }
 
-function saveWithHost(message) {
-  return new Promise((resolve, reject) => {
-    const port = chrome.runtime.connectNative(HOST);
-    let settled = false;
-    port.onMessage.addListener((result) => {
-      settled = true;
-      resolve(result);
-      port.disconnect();
-    });
-    port.onDisconnect.addListener(() => {
-      if (settled) return;
-      const detail = chrome.runtime.lastError?.message || "";
-      const unavailable = /not found|forbidden|failed to start|specified native messaging host/i.test(detail);
-      reject(new Error(unavailable
-        ? "저장 도우미(browser_host.py)가 등록되지 않았습니다. README의 설치 명령으로 연결해 주세요."
-        : "저장 도우미 연결이 중간에 종료되었습니다."));
-    });
-    port.postMessage(message);
+function syncQueueSession() {
+  session.set({
+    queue: downloadQueue.map((j) => ({
+      id: j.id,
+      title: j.title,
+      qualityLabel: j.qualityLabel,
+      state: j.state,
+      percent: j.percent,
+      processedSec: j.processedSec,
+      totalSec: j.totalSec,
+      etaSec: j.etaSec,
+      filename: j.filename || "",
+      error: j.error || "",
+    })),
+  }).catch(() => {});
+}
+
+function notifyResult(job) {
+  if (!chrome.notifications?.create) return;
+  const ok = job.state === "done";
+  chrome.notifications.create(`wvdl-${job.id}`, {
+    type: "basic",
+    iconUrl: chrome.runtime.getURL("icons/icon128.png"),
+    title: `${ok ? "저장 완료" : "저장 실패"} · ${job.qualityLabel ? "[" + job.qualityLabel + "] " : ""}${job.title}`,
+    message: ok ? `다운로드/WVdl/${job.filename}` : (job.error || "저장에 실패했습니다."),
   });
 }
 
-async function download(id, option) {
-  if (activeJobs.has(id)) throw new Error("이 탭에서 이미 파일을 저장하고 있습니다.");
-  activeJobs.add(id);
-  try {
-    const st = getState(id);
-    if (st.protected) throw new Error("이 페이지에서 복사 방지 재생이 감지되었습니다.");
-    const targetUrl = mediaUrl(option?.url);
-    if (!targetUrl) throw new Error("저장할 미디어 주소가 올바르지 않습니다.");
-    const tab = await chrome.tabs.get(id);
-    const stores = await chrome.cookies.getAllCookieStores();
-    const storeId = stores.find((store) => store.tabIds.includes(id))?.id;
-    const cookies = storeId ? await chrome.cookies.getAll({ url: targetUrl.href, storeId }) : [];
+function pumpQueue() {
+  if (activeJob) return;
+  const next = downloadQueue.find((j) => j.state === "queued");
+  if (!next) {
+    syncQueueSession();
+    return;
+  }
+  activeJob = next;
+  next.state = "running";
+  syncQueueSession();
 
-    const capturedPlaylists = {};
-    for (const [k, v] of st.playlists.entries()) {
-      capturedPlaylists[k] = v;
+  let settled = false;
+  const port = chrome.runtime.connectNative(HOST);
+  activePort = port;
+
+  const finalize = (state, filename = "", error = "") => {
+    if (settled) return;
+    settled = true;
+    next.state = state;
+    if (state === "done") {
+      next.percent = 100;
+      next.etaSec = 0;
+      next.filename = filename;
+    } else {
+      next.error = error;
     }
-    const capturedKeys = {
-      by_uri: st.keys.by_uri,
-      by_iv: st.keys.by_iv,
-      by_path: st.keys.by_path,
-      fallback: st.keys.multipleFallback ? "" : st.keys.fallback,
-    };
+    if (activeJob === next) {
+      activeJob = null;
+      activePort = null;
+    }
+    try { port.disconnect(); } catch {}
+    if (state === "done" || state === "failed") notifyResult(next);
+    syncQueueSession();
+    pumpQueue();
+  };
 
-    const result = await saveWithHost({
+  port.onMessage.addListener((msg) => {
+    if (!msg) return;
+    if (msg.type === "progress") {
+      next.percent = typeof msg.percent === "number" ? msg.percent : -1;
+      next.processedSec = Number(msg.processed_sec) || 0;
+      if (Number(msg.total_sec) > 0) next.totalSec = Number(msg.total_sec);
+      next.etaSec = typeof msg.eta_sec === "number" ? msg.eta_sec : -1;
+      syncQueueSession();
+      return;
+    }
+    if (msg.ok) {
+      finalize("done", msg.filename || "", "");
+    } else if (msg.canceled) {
+      finalize("canceled", "", "저장을 취소했습니다.");
+    } else {
+      finalize("failed", "", msg.error || "저장에 실패했습니다.");
+    }
+  });
+
+  port.onDisconnect.addListener(() => {
+    if (settled) return;
+    if (next.cancelRequested) {
+      finalize("canceled", "", "저장을 취소했습니다.");
+      return;
+    }
+    const detail = chrome.runtime.lastError?.message || "";
+    const unavailable = /not found|forbidden|failed to start|specified native messaging host/i.test(detail);
+    finalize("failed", "", unavailable
+      ? "저장 도우미(browser_host.py)가 등록되지 않았습니다. README의 설치 명령으로 연결해 주세요."
+      : "저장 도우미 연결이 중간에 종료되었습니다.");
+  });
+
+  port.postMessage(next.payload);
+}
+
+async function harvestRotatingKeys(tabId, st, targetUrl, selectedVariant) {
+  const playlistHref = (selectedVariant && st.playlists.has(selectedVariant)) ? selectedVariant : targetUrl.href;
+  const entry = st.playlists.get(playlistHref);
+  if (!entry || entry.kind !== "HLS") return;
+  const schedule = parseHlsKeySchedule(playlistHref, entry.body);
+  if (schedule.length <= 1) return;
+
+  let anyDirect = false;
+  let anyClient = false;
+  const missing = [];
+  for (const kp of schedule) {
+    const path = originAndPath(kp.uri);
+    if (st.keys.directPaths?.has(path)) anyDirect = true;
+    if (st.keys.clientPaths?.has(path)) anyClient = true;
+    if (!Object.hasOwn(st.keys.by_uri, kp.uri)) missing.push(kp);
+  }
+  if (!missing.length || !anyClient || (anyDirect && !anyClient)) return;
+
+  const opts = Number.isInteger(entry.frameId) ? { frameId: entry.frameId } : {};
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  try {
+    for (const kp of missing) {
+      if (Object.hasOwn(st.keys.by_uri, kp.uri)) continue;
+      await chrome.tabs.sendMessage(tabId, { command: "seekKey", time: kp.seekSec }, opts).catch(() => {});
+      for (let tick = 0; tick < 25; tick++) {
+        await sleep(180);
+        if (Object.hasOwn(st.keys.by_uri, kp.uri)) break;
+        if (tick === 11) {
+          await chrome.tabs.sendMessage(tabId, { command: "seekKey", time: kp.seekSec + 2 }, opts).catch(() => {});
+        }
+      }
+    }
+  } finally {
+    await chrome.tabs.sendMessage(tabId, { command: "restoreSeek" }, opts).catch(() => {});
+  }
+}
+
+async function enqueueDownload(id, option) {
+  const st = getState(id);
+  if (st.protected) throw new Error("이 페이지에서 복사 방지 재생이 감지되었습니다.");
+  const targetUrl = mediaUrl(option?.url);
+  if (!targetUrl) throw new Error("저장할 미디어 주소가 올바르지 않습니다.");
+  await harvestRotatingKeys(id, st, targetUrl, option?.selectedVariant || "");
+  const tab = await chrome.tabs.get(id);
+  const stores = await chrome.cookies.getAllCookieStores();
+  const storeId = stores.find((store) => store.tabIds.includes(id))?.id;
+  const cookies = storeId ? await chrome.cookies.getAll({ url: targetUrl.href, storeId }) : [];
+
+  const capturedPlaylists = {};
+  for (const [k, v] of st.playlists.entries()) {
+    capturedPlaylists[k] = { body: v.body, content_type: v.content_type, kind: v.kind };
+  }
+  const capturedKeys = {
+    by_uri: { ...st.keys.by_uri },
+    by_iv: { ...st.keys.by_iv },
+    by_path: { ...st.keys.by_path },
+    fallback: st.keys.multipleFallback ? "" : st.keys.fallback,
+  };
+
+  const finished = downloadQueue.filter((j) => j.state !== "queued" && j.state !== "running");
+  while (finished.length > 20) {
+    const oldest = finished.shift();
+    const idx = downloadQueue.indexOf(oldest);
+    if (idx >= 0) downloadQueue.splice(idx, 1);
+  }
+
+  const rawTitle = (tab.title || "").replace(/\s+/g, " ").trim();
+  const cleanTitle = rawTitle ? (rawTitle.length > 36 ? rawTitle.slice(0, 36) + "…" : rawTitle) : targetUrl.hostname;
+  const qualityLabel = option.height > 0 ? `${option.height}p` : (option.kind || "미디어");
+  const durationSec = Number(option.durationSec) || 0;
+
+  const job = {
+    id: nextJobId++,
+    title: cleanTitle,
+    qualityLabel,
+    state: "queued",
+    percent: -1,
+    processedSec: 0,
+    totalSec: durationSec > 0 ? Math.round(durationSec) : 0,
+    etaSec: -1,
+    filename: "",
+    error: "",
+    cancelRequested: false,
+    payload: {
       url: targetUrl.href,
       kind: option.kind || mediaType(targetUrl) || "",
       referrer: option.referrer || st.page || tab.url || "",
       selected_variant: option.selectedVariant || "",
+      duration_sec: durationSec,
       title: tab.title || "",
       user_agent: navigator.userAgent,
       cookies,
       captured_playlists: capturedPlaylists,
       captured_keys: capturedKeys,
-    });
-    if (!result?.ok) throw new Error(result?.error || "저장에 실패했습니다.");
-    return result.filename;
-  } finally {
-    activeJobs.delete(id);
+    },
+  };
+  downloadQueue.push(job);
+  syncQueueSession();
+  pumpQueue();
+  return { jobId: job.id, queued: Boolean(activeJob && activeJob.id !== job.id) };
+}
+
+function cancelJob(jobId) {
+  const job = downloadQueue.find((j) => j.id === jobId);
+  if (!job) return;
+  if (job.state === "queued") {
+    job.state = "canceled";
+    job.error = "저장을 취소했습니다.";
+    syncQueueSession();
+  } else if (job.state === "running" && activeJob === job) {
+    job.cancelRequested = true;
+    try { activePort?.disconnect(); } catch {}
+    job.state = "canceled";
+    job.error = "저장을 취소했습니다.";
+    activeJob = null;
+    activePort = null;
+    syncQueueSession();
+    pumpQueue();
   }
+}
+
+function cancelAllJobs() {
+  for (const j of downloadQueue) {
+    if (j.state === "queued") {
+      j.state = "canceled";
+      j.error = "저장을 취소했습니다.";
+    }
+  }
+  if (activeJob) {
+    const cur = activeJob;
+    cur.cancelRequested = true;
+    try { activePort?.disconnect(); } catch {}
+    cur.state = "canceled";
+    cur.error = "저장을 취소했습니다.";
+    activeJob = null;
+    activePort = null;
+  }
+  syncQueueSession();
+}
+
+function clearFinishedJobs() {
+  for (let i = downloadQueue.length - 1; i >= 0; i--) {
+    const st = downloadQueue[i].state;
+    if (st !== "queued" && st !== "running") downloadQueue.splice(i, 1);
+  }
+  syncQueueSession();
 }
 
 async function handlePanel(message) {
   const { command, id } = message;
+  if (command === "cancelJob") {
+    cancelJob(message.jobId);
+    return { ok: true };
+  }
+  if (command === "cancelAll") {
+    cancelAllJobs();
+    return { ok: true };
+  }
+  if (command === "clearFinished") {
+    clearFinishedJobs();
+    return { ok: true };
+  }
   if (!Number.isInteger(id)) throw new Error("영상 페이지를 연 탭에서 실행해 주세요.");
   if (command === "scan" || command === "init") {
     return scan(id);
@@ -413,7 +623,7 @@ async function handlePanel(message) {
     return { ok: true };
   }
   if (command === "save") {
-    return download(id, message.option);
+    return enqueueDownload(id, message.option);
   }
   throw new Error("지원하지 않는 요청입니다.");
 }
@@ -441,6 +651,7 @@ chrome.runtime.onMessage.addListener((message, sender, reply) => {
           body: p.body,
           content_type: p.contentType || "",
           kind: p.kind || "HLS",
+          frameId: Number.isInteger(sender.frameId) ? sender.frameId : undefined,
         });
         const res = upsertPlaylistItem(st.items, {
           url: parsed.href,

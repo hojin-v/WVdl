@@ -212,6 +212,16 @@
       reply({ ok: true });
       return false;
     }
+    if (message?.command === "seekKey") {
+      window.postMessage({ __wvdlSeek: { time: Number(message.time) || 0 } }, "*");
+      reply({ ok: true });
+      return false;
+    }
+    if (message?.command === "restoreSeek") {
+      window.postMessage({ __wvdlSeek: { restore: true } }, "*");
+      reply({ ok: true });
+      return false;
+    }
     if (!isTop) return false;
     if (message?.command === "showPicker") {
       const count = showPicker(message.items || [], Boolean(message.autoScroll));
