@@ -4,6 +4,12 @@ plugins {
 
 def releaseKeystorePath = System.getenv("WVDL_KEYSTORE_PATH")
 def hasReleaseKeystore = releaseKeystorePath != null && !releaseKeystorePath.trim().isEmpty() && file(releaseKeystorePath).exists()
+def envVersionCode = System.getenv("WVDL_VERSION_CODE")
+def appVersionCode = (envVersionCode != null && envVersionCode.isInteger() && envVersionCode.toInteger() > 0) ? envVersionCode.toInteger() : 1
+def envVersionName = System.getenv("WVDL_VERSION_NAME")
+def appVersionName = (envVersionName != null && !envVersionName.trim().isEmpty()) ? envVersionName.trim() : "0.1.${appVersionCode}"
+def envGitSha = System.getenv("WVDL_GIT_SHA")
+def appGitSha = (envGitSha != null && !envGitSha.trim().isEmpty()) ? envGitSha.trim() : "local"
 
 android {
     namespace "com.rabbyt.browser"
@@ -13,8 +19,10 @@ android {
         applicationId = "com.rabbyt.browser"
         minSdk = 30
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = appVersionCode
+        versionName = appVersionName
+        buildConfigField "String", "UPDATE_URL", '"https://github.com/hojin-v/WVdl/releases/latest/download/update.json"'
+        buildConfigField "String", "GIT_SHA", "\"${appGitSha}\""
         ndk {
             abiFilters "arm64-v8a"
         }

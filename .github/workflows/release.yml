@@ -67,6 +67,31 @@ jobs:
             echo "WVDL_KEY_PASSWORD=wvdl-ci-release" >> "$GITHUB_ENV"
           fi
 
+      - name: Determine release metadata
+        id: meta
+        run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+          VERSION_CODE=$((100 + GITHUB_RUN_NUMBER))
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            VERSION_NAME="${GITHUB_REF_NAME#v}"
+            NAME="WVdl ${GITHUB_REF_NAME}"
+          else
+            TAG="latest"
+            VERSION_NAME="0.1.${VERSION_CODE}"
+            NAME="WVdl v${VERSION_NAME} (${SHORT_SHA})"
+          fi
+          COMMIT_MSG=$(git log -1 --pretty=%s)
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "name=${NAME}" >> "$GITHUB_OUTPUT"
+          echo "sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "WVDL_VERSION_CODE=${VERSION_CODE}" >> "$GITHUB_ENV"
+          echo "WVDL_VERSION_NAME=${VERSION_NAME}" >> "$GITHUB_ENV"
+          echo "WVDL_GIT_SHA=${SHORT_SHA}" >> "$GITHUB_ENV"
+          echo "WVDL_COMMIT_MSG=${COMMIT_MSG}" >> "$GITHUB_ENV"
+
       - name: Run JS & Python tests
         run: |
           node --test tests/media.test.mjs
@@ -82,8 +107,22 @@ jobs:
           mkdir -p dist
           cp android/app/build/outputs/apk/release/app-release.apk dist/WVdl-release.apk
           (cd dist && sha256sum WVdl-release.apk > SHA256SUMS.txt)
+          APK_SHA=$(awk '{print $1}' dist/SHA256SUMS.txt)
+          python3 - "$WVDL_VERSION_CODE" "$WVDL_VERSION_NAME" "$WVDL_GIT_SHA" "$APK_SHA" "$WVDL_COMMIT_MSG" "${{ steps.meta.outputs.tag }}" <<'PY' > dist/update.json
+          import json, sys
+          code, name, sha, apk_sha, msg, tag = sys.argv[1:7]
+          print(json.dumps({
+              "versionCode": int(code),
+              "versionName": name,
+              "commit": sha,
+              "sha256": apk_sha,
+              "apkUrl": f"https://github.com/hojin-v/WVdl/releases/download/{tag}/WVdl-release.apk",
+              "notes": msg,
+          }, ensure_ascii=False, indent=2))
+          PY
           ls -lh dist/
           cat dist/SHA256SUMS.txt
+          cat dist/update.json
 
       - name: Upload APK workflow artifact
         uses: actions/upload-artifact@v4
@@ -92,19 +131,7 @@ jobs:
           path: |
             dist/WVdl-release.apk
             dist/SHA256SUMS.txt
-
-      - name: Determine release tag
-        id: meta
-        run: |
-          SHORT_SHA="${GITHUB_SHA::7}"
-          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
-            echo "name=WVdl ${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
-          else
-            echo "tag=latest" >> "$GITHUB_OUTPUT"
-            echo "name=WVdl Latest (${SHORT_SHA})" >> "$GITHUB_OUTPUT"
-          fi
-          echo "sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+            dist/update.json
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -112,11 +139,13 @@ jobs:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: ${{ steps.meta.outputs.name }}
           body: |
-            Automated WVdl Release APK build from commit `${{ steps.meta.outputs.sha }}`.
+            Automated WVdl Release APK build `v${{ steps.meta.outputs.version_name }}` (`${{ steps.meta.outputs.sha }}`).
 
             - File: `WVdl-release.apk` (Android 11+ / arm64-v8a)
             - Checksum: `SHA256SUMS.txt`
+            - Metadata: `update.json`
           make_latest: true
           files: |
             dist/WVdl-release.apk
             dist/SHA256SUMS.txt
+            dist/update.json

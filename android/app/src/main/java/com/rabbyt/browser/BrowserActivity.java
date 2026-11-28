@@ -51,6 +51,7 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.io.File;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -330,8 +331,14 @@ public final class BrowserActivity extends Activity {
     private Button pickButton;
     private Button queueButton;
     private Button cancelButton;
+    private LinearLayout updateBanner;
+    private TextView updateBannerText;
     private AlertDialog queueDialog;
     private LinearLayout queueListContainer;
+    private AlertDialog updateDialog;
+    private AppUpdater.ReleaseInfo availableUpdate;
+    private AppUpdater.DownloadTask activeUpdateDownload;
+    private File pendingInstallApk;
     private final List<Uri> frames = new ArrayList<>();
     private List<DownloadService.Job> downloadJobs = List.of();
     private volatile String currentPage = "";
@@ -358,9 +365,20 @@ public final class BrowserActivity extends Activity {
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
         WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG);
+        AppUpdater.cleanupCache(this);
         build();
         if (saved != null) { page.restoreState(saved); }
         openIntent(getIntent());
+        checkForAppUpdate();
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        if (pendingInstallApk != null && pendingInstallApk.isFile() && AppUpdater.canInstallPackages(this)) {
+            File ready = pendingInstallApk;
+            pendingInstallApk = null;
+            AppUpdater.installApk(this, ready);
+        }
     }
 
     @Override protected void onNewIntent(Intent intent) {
@@ -387,6 +405,14 @@ public final class BrowserActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        if (activeUpdateDownload != null) {
+            activeUpdateDownload.cancel();
+            activeUpdateDownload = null;
+        }
+        if (updateDialog != null) {
+            try { updateDialog.dismiss(); } catch (RuntimeException ignored) { }
+            updateDialog = null;
+        }
         if (queueDialog != null) {
             try { queueDialog.dismiss(); } catch (RuntimeException ignored) { }
             queueDialog = null;
@@ -440,6 +466,43 @@ public final class BrowserActivity extends Activity {
                 () -> open(address.getText().toString().trim()));
         toolbar.addView(goButton, new LinearLayout.LayoutParams(-2, dp(42)));
         root.addView(toolbar);
+
+        updateBanner = new LinearLayout(this);
+        updateBanner.setOrientation(LinearLayout.HORIZONTAL);
+        updateBanner.setGravity(Gravity.CENTER_VERTICAL);
+        updateBanner.setBackgroundColor(Color.rgb(15, 39, 34));
+        updateBanner.setPadding(dp(12), dp(6), dp(10), dp(6));
+        updateBanner.setVisibility(View.GONE);
+
+        updateBannerText = new TextView(this);
+        updateBannerText.setTextSize(13);
+        updateBannerText.setTypeface(null, Typeface.BOLD);
+        updateBannerText.setTextColor(Color.rgb(167, 243, 208));
+        updateBannerText.setSingleLine(true);
+        updateBannerText.setEllipsize(TextUtils.TruncateAt.END);
+        updateBanner.addView(updateBannerText, new LinearLayout.LayoutParams(0, -2, 1));
+
+        Button updateNowBtn = styledButton("업데이트", Color.rgb(16, 185, 129), Color.rgb(6, 19, 14), () -> {
+            if (availableUpdate != null) { showUpdateDialog(availableUpdate); }
+        });
+        updateNowBtn.setTextSize(12);
+        updateNowBtn.setTypeface(null, Typeface.BOLD);
+        updateNowBtn.setPadding(dp(12), 0, dp(12), 0);
+        LinearLayout.LayoutParams uBtnLp = new LinearLayout.LayoutParams(-2, dp(30));
+        uBtnLp.leftMargin = dp(8);
+        updateBanner.addView(updateNowBtn, uBtnLp);
+
+        Button dismissBannerBtn = styledButton("✕", Color.TRANSPARENT, Color.rgb(148, 163, 184), () -> {
+            updateBanner.setVisibility(View.GONE);
+            if (availableUpdate != null) { AppUpdater.markDismissed(this, availableUpdate.versionCode); }
+        });
+        dismissBannerBtn.setTextSize(13);
+        dismissBannerBtn.setPadding(dp(8), 0, dp(6), 0);
+        LinearLayout.LayoutParams xBtnLp = new LinearLayout.LayoutParams(-2, dp(30));
+        xBtnLp.leftMargin = dp(4);
+        updateBanner.addView(dismissBannerBtn, xBtnLp);
+
+        root.addView(updateBanner, new LinearLayout.LayoutParams(-1, -2));
 
         page = new WebView(this);
         page.setBackgroundColor(Color.rgb(18, 19, 22));
@@ -1185,6 +1248,123 @@ public final class BrowserActivity extends Activity {
         if (wasRunning) {
             status.setText("대기열에 추가됨 · " + job.displayTitle());
         }
+    }
+
+    private void checkForAppUpdate() {
+        AppUpdater.check(this, info -> {
+            if (info == null || isDestroyed() || isFinishing()) { return; }
+            availableUpdate = info;
+            updateBannerText.setText("새 버전 v" + info.versionName + " 업데이트 가능");
+            updateBanner.setVisibility(View.VISIBLE);
+            if (!AppUpdater.isDismissed(this, info.versionCode)) {
+                showUpdateDialog(info);
+            }
+        });
+    }
+
+    private void showUpdateDialog(AppUpdater.ReleaseInfo info) {
+        if (isDestroyed() || isFinishing()) { return; }
+        if (updateDialog != null && updateDialog.isShowing()) { return; }
+        StringBuilder message = new StringBuilder();
+        message.append("현재 버전: v").append(BuildConfig.VERSION_NAME).append('\n');
+        message.append("최신 버전: v").append(info.versionName);
+        if (!info.commit.isEmpty()) {
+            message.append(" (").append(info.commit).append(')');
+        }
+        if (!info.notes.isEmpty()) {
+            message.append("\n\n변경 내용:\n").append(info.notes);
+        }
+        updateDialog = new AlertDialog.Builder(this)
+                .setTitle("새 업데이트 알림")
+                .setMessage(message.toString())
+                .setPositiveButton("지금 업데이트", (d, w) -> startAppUpdateDownload(info))
+                .setNegativeButton("나중에", (d, w) -> AppUpdater.markDismissed(this, info.versionCode))
+                .create();
+        updateDialog.setOnDismissListener(d -> updateDialog = null);
+        updateDialog.show();
+    }
+
+    private void startAppUpdateDownload(AppUpdater.ReleaseInfo info) {
+        if (activeUpdateDownload != null) { return; }
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(dp(20), dp(16), dp(20), dp(10));
+
+        TextView label = new TextView(this);
+        label.setText("v" + info.versionName + " 다운로드 준비 중…");
+        label.setTextSize(14);
+        body.addView(label);
+
+        ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        bar.setMax(100);
+        bar.setIndeterminate(true);
+        bar.setProgressTintList(ColorStateList.valueOf(Color.rgb(16, 185, 129)));
+        LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(-1, dp(6));
+        barLp.topMargin = dp(12);
+        body.addView(bar, barLp);
+
+        AppUpdater.DownloadTask task = new AppUpdater.DownloadTask();
+        activeUpdateDownload = task;
+
+        AlertDialog progressDialog = new AlertDialog.Builder(this)
+                .setTitle("업데이트 다운로드")
+                .setView(body)
+                .setCancelable(false)
+                .setNegativeButton("취소", (d, w) -> task.cancel())
+                .create();
+        updateDialog = progressDialog;
+        progressDialog.setOnDismissListener(d -> {
+            if (updateDialog == progressDialog) { updateDialog = null; }
+        });
+        progressDialog.show();
+
+        task.start(this, info, new AppUpdater.DownloadCallback() {
+            @Override public void onProgress(int percent, long downloadedBytes, long totalBytes) {
+                if (isDestroyed() || !progressDialog.isShowing()) { return; }
+                if (percent >= 0) {
+                    bar.setIndeterminate(false);
+                    bar.setProgress(percent);
+                    label.setText(String.format(Locale.ROOT, "다운로드 중… %d%% (%.1f / %.1f MB)",
+                            percent, downloadedBytes / (1024.0 * 1024.0), totalBytes / (1024.0 * 1024.0)));
+                } else {
+                    bar.setIndeterminate(true);
+                    label.setText(String.format(Locale.ROOT, "다운로드 중… %.1f MB",
+                            downloadedBytes / (1024.0 * 1024.0)));
+                }
+            }
+
+            @Override public void onFinished(File apkFile, String error, boolean canceled) {
+                if (activeUpdateDownload == task) { activeUpdateDownload = null; }
+                if (progressDialog.isShowing()) {
+                    try { progressDialog.dismiss(); } catch (RuntimeException ignored) { }
+                }
+                if (isDestroyed() || isFinishing() || canceled) { return; }
+                if (apkFile == null || error != null) {
+                    new AlertDialog.Builder(BrowserActivity.this)
+                            .setTitle("업데이트 실패")
+                            .setMessage(error == null ? "업데이트 파일을 내려받지 못했습니다." : error)
+                            .setPositiveButton("닫기", null)
+                            .show();
+                    return;
+                }
+                triggerApkInstall(apkFile);
+            }
+        });
+    }
+
+    private void triggerApkInstall(File apkFile) {
+        if (AppUpdater.canInstallPackages(this)) {
+            updateBanner.setVisibility(View.GONE);
+            AppUpdater.installApk(this, apkFile);
+            return;
+        }
+        pendingInstallApk = apkFile;
+        new AlertDialog.Builder(this)
+                .setTitle("설치 권한 필요")
+                .setMessage("앱을 바로 업데이트하려면 '이 출처 허용'을 켜 주세요. 설정 후 돌아오면 설치 화면이 자동으로 열립니다.")
+                .setPositiveButton("설정으로 이동", (d, w) -> startActivity(AppUpdater.unknownSourcesIntent(this)))
+                .setNegativeButton("취소", (d, w) -> pendingInstallApk = null)
+                .show();
     }
 
     private static boolean sameSite(Uri first, Uri second) {
