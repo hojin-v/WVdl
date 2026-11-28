@@ -46,12 +46,18 @@ jobs:
         run: |
           KEYSTORE_FILE="$RUNNER_TEMP/wvdl-release.keystore"
           if [ -n "$KEYSTORE_B64" ]; then
-            echo "$KEYSTORE_B64" | base64 -d > "$KEYSTORE_FILE"
+            if [ -z "$KEYSTORE_PASS" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASS" ]; then
+              echo "::error::WVDL_KEYSTORE_BASE64 is set, but password or alias secret is missing."
+              exit 1
+            fi
+            printf '%s' "$KEYSTORE_B64" | tr -d '[:space:]' | base64 -d > "$KEYSTORE_FILE"
+            echo "Signing with configured persistent release keystore secret (alias: $KEY_ALIAS)."
             echo "WVDL_KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
             echo "WVDL_KEYSTORE_PASSWORD=$KEYSTORE_PASS" >> "$GITHUB_ENV"
             echo "WVDL_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
             echo "WVDL_KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
           else
+            echo "Signing with temporary CI release keystore (no WVDL_KEYSTORE_BASE64 secret)."
             keytool -genkeypair -v \
               -keystore "$KEYSTORE_FILE" \
               -storepass wvdl-ci-release \
