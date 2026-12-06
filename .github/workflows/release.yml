@@ -83,16 +83,18 @@ jobs:
             VERSION_NAME="${GITHUB_REF_NAME#v}"
             NAME="WVdl ${GITHUB_REF_NAME}"
           else
-            TAG="latest"
             VERSION_NAME="0.1.${VERSION_CODE}"
+            TAG="v${VERSION_NAME}"
             NAME="WVdl v${VERSION_NAME} (${SHORT_SHA})"
           fi
           COMMIT_MSG=$(git log -1 --pretty=%s)
+          BUILD_TIME_KST=$(TZ=Asia/Seoul date '+%Y-%m-%d %H:%M:%S KST')
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "name=${NAME}" >> "$GITHUB_OUTPUT"
           echo "sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
           echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
           echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "build_time_kst=${BUILD_TIME_KST}" >> "$GITHUB_OUTPUT"
           echo "WVDL_VERSION_CODE=${VERSION_CODE}" >> "$GITHUB_ENV"
           echo "WVDL_VERSION_NAME=${VERSION_NAME}" >> "$GITHUB_ENV"
           echo "WVDL_GIT_SHA=${SHORT_SHA}" >> "$GITHUB_ENV"
@@ -143,10 +145,13 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           name: ${{ steps.meta.outputs.name }}
           body: |
             Automated WVdl Release APK build `v${{ steps.meta.outputs.version_name }}` (`${{ steps.meta.outputs.sha }}`).
 
+            - Built at: `${{ steps.meta.outputs.build_time_kst }}`
+            - Commit: ${{ env.WVDL_COMMIT_MSG }}
             - File: `WVdl-release.apk` (Android 11+ / arm64-v8a)
             - Checksum: `SHA256SUMS.txt`
             - Metadata: `update.json`
