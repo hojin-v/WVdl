@@ -103,6 +103,20 @@ export function parseMasterVariants(masterHref, body, referrer = "") {
   return result;
 }
 
+export function parseMasterMediaUris(masterHref, body) {
+  if (!masterHref || !body || !body.includes("#EXT-X-MEDIA:")) return [];
+  const out = new Set();
+  for (const rawLine of body.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line.startsWith("#EXT-X-MEDIA:")) continue;
+    const m = line.match(/\bURI="([^"]+)"/);
+    if (!m) continue;
+    const resolved = mediaUrl(m[1].trim(), masterHref);
+    if (resolved) out.add(resolved.href);
+  }
+  return [...out];
+}
+
 export function parseMediaDuration(body) {
   if (!body) return 0;
   let total = 0;
@@ -115,32 +129,48 @@ export function parseMediaDuration(body) {
 
 export function parseHlsKeySchedule(playlistHref, body) {
   if (!playlistHref || !body || !body.includes("#EXT-X-KEY:")) return [];
+  const entries = [];
   const seen = new Map();
   let elapsed = 0;
   let pendingUri = "";
+  let pendingIv = "";
   for (const rawLine of body.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (line.startsWith("#EXT-X-KEY:")) {
       if (/METHOD=NONE/i.test(line)) {
         pendingUri = "";
+        pendingIv = "";
         continue;
       }
       const m = line.match(/\bURI="([^"]+)"/);
       if (m) {
         const resolved = mediaUrl(m[1].trim(), playlistHref);
-        if (resolved) pendingUri = resolved.href;
+        if (resolved) {
+          pendingUri = resolved.href;
+          const ivm = line.match(/\bIV=([^,\s]+)/i);
+          pendingIv = ivm ? normalizeIv(ivm[1]) : "";
+        }
       }
     } else if (line.startsWith("#EXTINF:")) {
       const dm = line.match(/^#EXTINF:([0-9.]+)/i);
       const dur = dm ? (Number(dm[1]) || 0) : 0;
       if (pendingUri) {
-        if (!seen.has(pendingUri)) seen.set(pendingUri, elapsed + Math.min(0.5, dur * 0.25));
+        if (!seen.has(pendingUri)) {
+          const item = { uri: pendingUri, seekSec: elapsed + Math.min(0.5, dur * 0.25), startSec: elapsed, spanSec: 0, iv: pendingIv };
+          seen.set(pendingUri, item);
+          entries.push(item);
+        }
         pendingUri = "";
+        pendingIv = "";
       }
       elapsed += dur;
     }
   }
-  return Array.from(seen.entries()).map(([uri, seekSec]) => ({ uri, seekSec }));
+  for (let i = 0; i < entries.length; i++) {
+    const nextStart = i + 1 < entries.length ? entries[i + 1].startSec : elapsed;
+    entries[i].spanSec = Math.max(0, nextStart - entries[i].startSec);
+  }
+  return entries.map(({ uri, seekSec, spanSec, iv }) => ({ uri, seekSec, spanSec, iv }));
 }
 
 export function formatDuration(seconds) {
@@ -250,8 +280,12 @@ export function upsertPlaylistItem(items, { url, kind, referrer = "", isMainFram
   let absorbedW = 0;
   let absorbedH = 0;
   let filtered = items;
+  const mediaUris = (kind === "HLS" && variants.length > 0) ? parseMasterMediaUris(url, body) : [];
   if (variants.length > 0) {
-    const childSet = new Set(variants.flatMap(v => [v.url, v.variantUri, v.selectedVariant].filter(Boolean)));
+    const childSet = new Set([
+      ...variants.flatMap(v => [v.url, v.variantUri, v.selectedVariant].filter(Boolean)),
+      ...mediaUris,
+    ]);
     filtered = items.filter(existing => {
       if (existing.url !== url && childSet.has(existing.url)) {
         if ((existing.durationSec || 0) > absorbedDuration) absorbedDuration = existing.durationSec;
@@ -302,6 +336,7 @@ export function upsertPlaylistItem(items, { url, kind, referrer = "", isMainFram
       if (v.variantUri) members.add(v.variantUri);
       if (v.selectedVariant) members.add(v.selectedVariant);
     }
+    for (const mu of mediaUris) members.add(mu);
     target.memberUrls = [...members];
   }
 

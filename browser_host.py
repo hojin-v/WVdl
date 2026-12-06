@@ -6,33 +6,46 @@ Python standard library.
 """
 import argparse
 import base64
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, TimeoutError as FutureTimeoutError, wait as wait_futures
+import http.client
 from http.cookiejar import Cookie, CookieJar, DefaultCookiePolicy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import queue
+import random
 import re
 import shlex
 import shutil
+import ssl
 import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from urllib.error import HTTPError, URLError
-from urllib.parse import urljoin, urlsplit
-from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, Request, build_opener
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit
+from urllib.request import Request
 from uuid import uuid4
 
 HOST = "com.wvdl.host"
 MAX_MESSAGE = 8 * 1024 * 1024
 MAX_PLAYLIST_BYTES = 4_000_000
 MAX_PREFETCH_BYTES = 16 * 1024 * 1024
-PREFETCH_THREADS = 10
-PREFETCH_AHEAD = 12
-MAX_ATTEMPTS = 3
+MAX_PREFETCH_CACHE_BYTES = 96 * 1024 * 1024
+PREFETCH_THREADS = 16
+PREFETCH_AHEAD = 40
+MIN_PREFETCH_AHEAD = 6
+MAX_ATTEMPTS = 5
+ATTEMPT_TIMEOUTS = (12, 15, 20, 25, 25)
+ATTEMPT_BACKOFFS = (0.25, 0.6, 1.2, 2.0)
+HEDGE_WAIT_SEC = 12.0
+RETRYABLE_STATUSES = frozenset({408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526})
+STANDARD_HLS_EXTS = frozenset({
+    "ts", "m2ts", "mp4", "m4s", "m4a", "m4v", "aac", "ac3", "ec3", "mp3", "fmp4", "cmfv", "cmfa",
+})
+VOLATILE_KEY_PARAMS = frozenset({"t", "e", "tok", "exp", "token", "expires", "sig", "signature", "ts", "expires_at"})
 EXTENSION_ID = re.compile(r"[a-p]{32}\Z")
 BROWSER_FOLDERS = {
     "chrome": ("google-chrome", "Google/Chrome", r"Software\Google\Chrome\NativeMessagingHosts"),
@@ -44,6 +57,7 @@ BROWSER_FOLDERS = {
 HLS_URI_RE = re.compile(r'(\b(?:[A-Z0-9-]*URI)=")([^"]+)(")')
 HLS_IV_RE = re.compile(r"\bIV=([^,\s]+)", re.IGNORECASE)
 HLS_BW_RE = re.compile(r"\bBANDWIDTH=(\d+)", re.IGNORECASE)
+HLS_ATTR_RE = re.compile(r'\b([A-Z0-9-]+)=("[^"]*"|[^,\s]+)')
 DASH_URI_RE = re.compile(
     r'(<BaseURL(?:\s[^>]*)?>)([^<]+)(</BaseURL>)|(\b(?:media|initialization|sourceURL|href)=["\'])([^"\']+)(["\'])'
 )
@@ -142,6 +156,45 @@ def _origin_and_path(url_str):
     return f"{u.scheme.lower()}://{u.netloc.lower()}{u.path or '/'}"
 
 
+def _canonical_key_uri(url_str):
+    try:
+        u = http_url(url_str)
+    except ValueError:
+        return ""
+    if not u.query:
+        return ""
+    kept = [(k, v) for k, v in parse_qsl(u.query, keep_blank_values=True) if k.lower() not in VOLATILE_KEY_PARAMS]
+    if not kept:
+        return ""
+    kept.sort()
+    return f"{u.scheme.lower()}://{u.netloc.lower()}{u.path or '/'}?{urlencode(kept)}"
+
+
+def _parse_hls_attrs(line):
+    attrs = {}
+    colon = line.find(":")
+    if colon < 0:
+        return attrs
+    for m in HLS_ATTR_RE.finditer(line[colon + 1:]):
+        val = m.group(2)
+        if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+            val = val[1:-1]
+        attrs[m.group(1).upper()] = val
+    return attrs
+
+
+def _retry_delay(attempt, retry_after=None):
+    base = ATTEMPT_BACKOFFS[min(attempt - 1, len(ATTEMPT_BACKOFFS) - 1)]
+    if retry_after:
+        try:
+            ra = float(str(retry_after).strip())
+            if ra > 0:
+                return min(8.0, max(base, ra))
+        except ValueError:
+            pass
+    return base + random.uniform(0.0, 0.2)
+
+
 def _classify(url_str, content_type=""):
     path = urlsplit(url_str).path.lower()
     ext = path.rsplit(".", 1)[-1] if "." in path else ""
@@ -155,9 +208,91 @@ def _classify(url_str, content_type=""):
     return ""
 
 
-class _NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
+class _ConnectionPool:
+    MAX_PER_HOST = 24
+    MAX_IDLE_SEC = 45.0
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._pools = {}
+        self._ssl_ctx = ssl.create_default_context()
+        self._closed = False
+
+    def acquire(self, scheme, host, port, timeout, force_fresh=False):
+        key = (scheme, host.lower(), port)
+        if not force_fresh and not self._closed:
+            with self._lock:
+                q = self._pools.get(key)
+            if q is not None:
+                now = time.monotonic()
+                while True:
+                    try:
+                        conn, ts = q.get_nowait()
+                    except queue.Empty:
+                        break
+                    if now - ts > self.MAX_IDLE_SEC or conn.sock is None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                        continue
+                    conn.timeout = timeout
+                    try:
+                        conn.sock.settimeout(timeout)
+                        return conn, key, True
+                    except OSError:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+        if scheme == "https":
+            conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=self._ssl_ctx)
+        else:
+            conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        return conn, key, False
+
+    def release(self, key, conn):
+        if self._closed or conn is None or conn.sock is None:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            return
+        with self._lock:
+            if self._closed:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                return
+            q = self._pools.get(key)
+            if q is None:
+                q = queue.LifoQueue(maxsize=self.MAX_PER_HOST)
+                self._pools[key] = q
+        try:
+            q.put_nowait((conn, time.monotonic()))
+        except queue.Full:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def close_all(self):
+        with self._lock:
+            self._closed = True
+            queues = list(self._pools.values())
+            self._pools.clear()
+        for q in queues:
+            while True:
+                try:
+                    conn, _ = q.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
 
 class MediaRelay:
@@ -168,7 +303,7 @@ class MediaRelay:
         self.selected_variant = str(message.get("selected_variant") or "")
         self.jar = CookieJar()
         load_cookies(self.jar, target, message.get("cookies"))
-        self.opener = build_opener(_NoRedirect(), HTTPCookieProcessor(self.jar))
+        self.pool = _ConnectionPool()
 
         self.captured_playlists = {}
         raw_playlists = message.get("captured_playlists")
@@ -179,12 +314,17 @@ class MediaRelay:
                         self.captured_playlists[k] = v
 
         self.keys_by_uri = {}
+        self.keys_by_canonical = {}
         self.keys_by_iv = {}
         self.keys_by_path = {}
         self.fallback_key = None
         raw_keys = message.get("captured_keys")
         if isinstance(raw_keys, dict):
             self._decode_key_map(raw_keys.get("by_uri"), self.keys_by_uri)
+            for uri_k, raw_v in self.keys_by_uri.items():
+                canon = _canonical_key_uri(uri_k)
+                if canon:
+                    self.keys_by_canonical[canon] = raw_v
             self._decode_key_map(raw_keys.get("by_iv"), self.keys_by_iv, normalize_iv=True)
             self._decode_key_map(raw_keys.get("by_path"), self.keys_by_path)
             fb = raw_keys.get("fallback")
@@ -197,17 +337,23 @@ class MediaRelay:
                     pass
 
         self.inline_keys = {}
+        self.segment_aliases = {}
         self.expected_key_urls = set()
         self._key_seq = 0
+        self._seg_seq = 0
+        self._playlist_seq = 0
         self._lock = threading.Lock()
-        self.segment_order = []
-        self.segment_index = {}
+        self.playlist_segments = {}
+        self.playlist_cursors = {}
+        self.segment_lookup = {}
         self.playlist_duration_sec = 0.0
         self.total_segments = 0
         self.completed_segments = 0
         self.expected_bytes = -1
         self.transferred_bytes = 0
         self.prefetch_cache = {}
+        self.prefetch_sizes = {}
+        self.cached_bytes = 0
         self.prefetcher = ThreadPoolExecutor(max_workers=PREFETCH_THREADS)
         self.closed = False
         self.failure = ""
@@ -254,7 +400,10 @@ class MediaRelay:
             for fut in self.prefetch_cache.values():
                 fut.cancel()
             self.prefetch_cache.clear()
+            self.prefetch_sizes.clear()
+            self.cached_bytes = 0
         self.prefetcher.shutdown(wait=False, cancel_futures=True)
+        self.pool.close_all()
         if self.server:
             self.server.shutdown()
             self.server.server_close()
@@ -269,6 +418,18 @@ class MediaRelay:
         query = f"?{u.query}" if u.query else ""
         return f"http://127.0.0.1:{self.server.server_port}/{self.secret}/{enc}{path}{query}"
 
+    def _local_segment_url(self, target_url):
+        u = http_url(target_url)
+        path = (u.path or "").lower()
+        ext = path.rsplit(".", 1)[-1] if "." in path.rsplit("/", 1)[-1] else ""
+        if ext in STANDARD_HLS_EXTS:
+            return self.local_url(target_url)
+        with self._lock:
+            self._seg_seq += 1
+            sid = f"s{self._seg_seq}.ts"
+            self.segment_aliases[sid] = u.geturl()
+        return f"http://127.0.0.1:{self.server.server_port}/{self.secret}/__seg__/{sid}"
+
     def _local_key_url(self, key_bytes):
         with self._lock:
             self._key_seq += 1
@@ -282,6 +443,10 @@ class MediaRelay:
         iv = _normalize_iv(iv_raw)
         if iv and iv in self.keys_by_iv:
             return self.keys_by_iv[iv]
+        if key_url:
+            canon = _canonical_key_uri(key_url)
+            if canon and canon in self.keys_by_canonical:
+                return self.keys_by_canonical[canon]
         if not allow_fallback:
             return None
         if key_url:
@@ -291,6 +456,10 @@ class MediaRelay:
         return self.fallback_key
 
     def _upstream_url(self, raw_path):
+        seg_prefix = f"/{self.secret}/__seg__/"
+        if raw_path.startswith(seg_prefix):
+            sid = raw_path[len(seg_prefix):].split("?", 1)[0]
+            return self.segment_aliases.get(sid)
         parts = raw_path.split("/", 3)
         if len(parts) != 4 or parts[1] != self.secret:
             return None
@@ -301,10 +470,11 @@ class MediaRelay:
         except (ValueError, UnicodeDecodeError):
             return None
 
-    def _build_headers(self, upstream_url, range_hdr=""):
+    def _build_headers(self, upstream_url, range_hdr="", keep_alive=True):
         u = http_url(upstream_url)
         hdrs = request_headers(self.message, u)
         hdrs["Accept-Encoding"] = "identity"
+        hdrs["Connection"] = "keep-alive" if keep_alive else "close"
         ref = hdrs.get("Referer")
         if ref:
             ru = urlsplit(ref)
@@ -313,65 +483,209 @@ class MediaRelay:
         if range_hdr and re.fullmatch(r"bytes=[0-9]+-[0-9]*", range_hdr):
             if not _classify(upstream_url):
                 hdrs["Range"] = range_hdr
+        cookie_req = Request(upstream_url)
+        self.jar.add_cookie_header(cookie_req)
+        cookie_hdr = cookie_req.get_header("Cookie")
+        if cookie_hdr:
+            hdrs["Cookie"] = cookie_hdr
         return hdrs
 
-    def _schedule_prefetch(self, from_idx):
-        if self.closed or not self.segment_order:
+    def _open_upstream(self, upstream_url, method, range_hdr="", timeout=15, force_fresh=False):
+        u = http_url(upstream_url)
+        scheme = u.scheme.lower()
+        host = u.hostname
+        port = u.port or (443 if scheme == "https" else 80)
+        target_path = (u.path or "/") + (f"?{u.query}" if u.query else "")
+        headers = self._build_headers(upstream_url, range_hdr, keep_alive=not self.closed)
+
+        for try_fresh in (False, True):
+            use_fresh = force_fresh or try_fresh
+            conn, key, reused = self.pool.acquire(scheme, host, port, timeout, force_fresh=use_fresh)
+            try:
+                conn.request(method, target_path, headers=headers)
+                resp = conn.getresponse()
+                return conn, resp, key
+            except (http.client.HTTPException, OSError, TimeoutError):
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                if reused and not try_fresh and not self.closed:
+                    continue
+                raise
+
+    @staticmethod
+    def _drain_and_finish(pool, key, conn, resp, limit=65536):
+        try:
+            if resp is not None and not resp.isclosed():
+                cl = resp.getheader("Content-Length")
+                if cl and cl.isdigit() and int(cl) <= limit:
+                    resp.read()
+                elif not cl:
+                    resp.read(limit)
+                else:
+                    conn.close()
+                    return
+            if resp is not None and not resp.will_close and resp.isclosed():
+                pool.release(key, conn)
+            else:
+                conn.close()
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _schedule_prefetch(self, pid, from_idx):
+        if self.closed:
             return
         with self._lock:
-            stale = [u for u in list(self.prefetch_cache) if self.segment_index.get(u, from_idx) < from_idx - 1]
+            order = self.playlist_segments.get(pid)
+            if not order:
+                return
+            cursor = max(self.playlist_cursors.get(pid, 0), from_idx)
+            self.playlist_cursors[pid] = cursor
+            stale = []
+            for u in list(self.prefetch_cache):
+                loc = self.segment_lookup.get(u)
+                if loc is not None and loc[0] == pid and loc[1] < cursor - 1:
+                    stale.append(u)
             for u in stale:
                 fut = self.prefetch_cache.pop(u, None)
+                sz = self.prefetch_sizes.pop(u, 0)
+                if sz:
+                    self.cached_bytes = max(0, self.cached_bytes - sz)
                 if fut:
                     fut.cancel()
-            end = min(len(self.segment_order), from_idx + PREFETCH_AHEAD)
-            for i in range(max(0, from_idx), end):
-                seg = self.segment_order[i]
-                if seg not in self.prefetch_cache and not self.closed:
-                    self.prefetch_cache[seg] = self.prefetcher.submit(self._fetch_buffered, seg)
+            end = min(len(order), cursor + PREFETCH_AHEAD)
+            min_end = min(len(order), cursor + MIN_PREFETCH_AHEAD)
+            for i in range(max(0, cursor), end):
+                if self.closed:
+                    break
+                if i >= min_end and self.cached_bytes >= MAX_PREFETCH_CACHE_BYTES:
+                    break
+                seg = order[i]
+                if seg not in self.prefetch_cache:
+                    self.prefetch_cache[seg] = self.prefetcher.submit(self._fetch_buffered_cached, pid, seg)
 
-    def _fetch_buffered(self, upstream_url):
+    def _fetch_buffered_cached(self, pid, upstream_url):
+        result = self._fetch_buffered(upstream_url, force_fresh=False)
+        if result and "body" in result and not self.closed:
+            size = len(result["body"])
+            with self._lock:
+                if upstream_url in self.prefetch_cache:
+                    self.prefetch_sizes[upstream_url] = size
+                    self.cached_bytes += size
+        if not self.closed and pid is not None:
+            with self._lock:
+                cursor = self.playlist_cursors.get(pid, 0)
+            self._schedule_prefetch(pid, cursor)
+        return result
+
+    def _fetch_buffered(self, upstream_url, force_fresh=False):
         for attempt in range(MAX_ATTEMPTS):
             if self.closed:
                 return None
             if attempt > 0:
-                time.sleep(0.35 if attempt == 1 else 0.9)
-            req = Request(upstream_url, headers=self._build_headers(upstream_url), method="GET")
+                time.sleep(_retry_delay(attempt))
+            timeout = ATTEMPT_TIMEOUTS[min(attempt, len(ATTEMPT_TIMEOUTS) - 1)]
+            conn = None
+            resp = None
+            key = None
             try:
-                with self.opener.open(req, timeout=25) as resp:
-                    code = resp.status
-                    if 300 <= code < 400 and resp.headers.get("Location"):
-                        return {"redirect": urljoin(upstream_url, resp.headers["Location"])}
-                    expected = resp.headers.get("Content-Length")
-                    expected_len = int(expected) if expected and expected.isdigit() else -1
-                    if expected_len > MAX_PREFETCH_BYTES:
-                        return None
-                    chunks = []
-                    total = 0
-                    while not self.closed:
-                        buf = resp.read(65536)
-                        if not buf:
-                            break
-                        total += len(buf)
-                        if total > MAX_PREFETCH_BYTES:
-                            return None
-                        chunks.append(buf)
-                    if expected_len >= 0 and total != expected_len:
+                conn, resp, key = self._open_upstream(
+                    upstream_url, "GET", timeout=timeout, force_fresh=(force_fresh or attempt > 0),
+                )
+                code = resp.status
+                loc = resp.getheader("Location")
+                if 300 <= code < 400 and loc:
+                    self._drain_and_finish(self.pool, key, conn, resp)
+                    return {"redirect": urljoin(upstream_url, loc)}
+                if code in RETRYABLE_STATUSES:
+                    retry_after = resp.getheader("Retry-After") if code == 429 else None
+                    self._drain_and_finish(self.pool, key, conn, resp)
+                    if attempt + 1 < MAX_ATTEMPTS:
+                        if retry_after:
+                            time.sleep(_retry_delay(attempt + 1, retry_after))
                         continue
-                    return {
-                        "code": code,
-                        "content_type": resp.headers.get("Content-Type", "application/octet-stream"),
-                        "body": b"".join(chunks),
-                    }
-            except HTTPError as err:
-                if 300 <= err.code < 400 and err.headers and err.headers.get("Location"):
-                    return {"redirect": urljoin(upstream_url, err.headers["Location"])}
-                if err.code in (429, 500, 502, 503, 504):
+                    return {"code": code}
+                if code >= 400:
+                    self._drain_and_finish(self.pool, key, conn, resp)
+                    return {"code": code}
+                expected = resp.getheader("Content-Length")
+                expected_len = int(expected) if expected and expected.isdigit() else -1
+                if expected_len > MAX_PREFETCH_BYTES:
+                    conn.close()
+                    return None
+                chunks = []
+                total = 0
+                truncated = False
+                while not self.closed:
+                    buf = resp.read(65536)
+                    if not buf:
+                        break
+                    total += len(buf)
+                    if total > MAX_PREFETCH_BYTES:
+                        conn.close()
+                        return None
+                    chunks.append(buf)
+                if self.closed:
+                    conn.close()
+                    return None
+                if expected_len >= 0 and total != expected_len:
+                    truncated = True
+                if truncated:
+                    conn.close()
                     continue
-                return {"code": err.code}
-            except (URLError, OSError, TimeoutError):
+                ct = resp.getheader("Content-Type") or "application/octet-stream"
+                if resp.will_close:
+                    conn.close()
+                else:
+                    self.pool.release(key, conn)
+                return {
+                    "code": code,
+                    "content_type": ct,
+                    "body": b"".join(chunks),
+                }
+            except (http.client.HTTPException, OSError, TimeoutError):
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
                 continue
         return None
+
+    def _await_prefetched(self, upstream, fut):
+        try:
+            return fut.result(timeout=HEDGE_WAIT_SEC)
+        except FutureTimeoutError:
+            if self.closed:
+                return None
+            hedge = self.prefetcher.submit(self._fetch_buffered, upstream, True)
+            pending = {fut, hedge}
+            deadline = time.monotonic() + 72.0
+            while pending and not self.closed:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                done, pending = wait_futures(pending, timeout=remaining, return_when=FIRST_COMPLETED)
+                if not done:
+                    break
+                for finished in done:
+                    try:
+                        res = finished.result()
+                    except Exception:
+                        res = None
+                    if res is not None:
+                        for other in pending:
+                            other.cancel()
+                        return res
+            for other in pending:
+                other.cancel()
+            return None
+        except Exception:
+            return None
 
     def _set_http_failure(self, code):
         if code in (401, 403, 451):
@@ -392,6 +706,27 @@ class MediaRelay:
         handler.end_headers()
         if method == "GET" and data:
             handler.wfile.write(data)
+
+    def _serve_prefetched(self, handler, method, prefetched, count_segment=True):
+        if "redirect" in prefetched:
+            try:
+                loc = self.local_url(prefetched["redirect"])
+            except ValueError:
+                self._send_bytes(handler, 502, "text/plain", b"", method)
+                return True
+            self._send_bytes(handler, 302, "text/plain", b"", method, {"Location": loc})
+            return True
+        if prefetched.get("code", 0) >= 400:
+            self._set_http_failure(prefetched["code"])
+            self._send_bytes(handler, prefetched["code"], "text/plain", b"", method)
+            return True
+        if "body" in prefetched:
+            self._send_bytes(handler, prefetched["code"], prefetched["content_type"], prefetched["body"], method)
+            if count_segment:
+                with self._lock:
+                    self.completed_segments += 1
+            return True
+        return False
 
     def _handle(self, handler, method):
         key_prefix = f"/{self.secret}/__key__/"
@@ -422,35 +757,38 @@ class MediaRelay:
             return
 
         range_hdr = (handler.headers.get("Range") or "").strip()
+        seg_loc = self.segment_lookup.get(upstream)
         if method == "GET" and range_hdr in ("", "bytes=0-"):
-            pos = self.segment_index.get(upstream)
-            if pos is not None:
-                self._schedule_prefetch(pos + 1)
+            if seg_loc is not None:
+                pid, pos = seg_loc
                 with self._lock:
                     fut = self.prefetch_cache.pop(upstream, None)
+                    sz = self.prefetch_sizes.pop(upstream, 0)
+                    if sz:
+                        self.cached_bytes = max(0, self.cached_bytes - sz)
+                self._schedule_prefetch(pid, pos + 1)
                 if fut is not None:
-                    try:
-                        prefetched = fut.result(timeout=30)
-                    except Exception:
-                        prefetched = None
-                    if prefetched:
-                        if "redirect" in prefetched:
-                            try:
-                                loc = self.local_url(prefetched["redirect"])
-                            except ValueError:
-                                self._send_bytes(handler, 502, "text/plain", b"", method)
-                                return
-                            self._send_bytes(handler, 302, "text/plain", b"", method, {"Location": loc})
-                            return
-                        if prefetched.get("code", 0) >= 400:
-                            self._set_http_failure(prefetched["code"])
-                            self._send_bytes(handler, prefetched["code"], "text/plain", b"", method)
-                            return
-                        if "body" in prefetched:
-                            self._send_bytes(handler, prefetched["code"], prefetched["content_type"], prefetched["body"], method)
-                            with self._lock:
-                                self.completed_segments += 1
-                            return
+                    prefetched = self._await_prefetched(upstream, fut)
+                    if prefetched and self._serve_prefetched(handler, method, prefetched, count_segment=True):
+                        return
+                # Segment fallback: always buffer & verify full body before responding
+                buffered = self._fetch_buffered(upstream, force_fresh=True)
+                if buffered and self._serve_prefetched(handler, method, buffered, count_segment=True):
+                    return
+                if not self.closed:
+                    self.failure = "미디어 서버에 연결하지 못했습니다. 현재 탭에서 영상이 열리는지 확인해 주세요."
+                    self._send_bytes(handler, 502, "text/plain", b"", method)
+                return
+            else:
+                with self._lock:
+                    fut = self.prefetch_cache.pop(upstream, None)
+                    sz = self.prefetch_sizes.pop(upstream, 0)
+                    if sz:
+                        self.cached_bytes = max(0, self.cached_bytes - sz)
+                if fut is not None:
+                    prefetched = self._await_prefetched(upstream, fut)
+                    if prefetched and self._serve_prefetched(handler, method, prefetched, count_segment=False):
+                        return
 
         last_err = None
         last_code = 0
@@ -458,89 +796,204 @@ class MediaRelay:
             if self.closed:
                 return
             if attempt > 0:
-                time.sleep(0.35 if attempt == 1 else 0.9)
-            req = Request(upstream, headers=self._build_headers(upstream, range_hdr), method=method)
+                time.sleep(_retry_delay(attempt))
+            timeout = ATTEMPT_TIMEOUTS[min(attempt, len(ATTEMPT_TIMEOUTS) - 1)]
+            conn = None
+            resp = None
+            key = None
             try:
-                with self.opener.open(req, timeout=25) as resp:
-                    code = resp.status
-                    if 300 <= code < 400 and resp.headers.get("Location"):
-                        dest = urljoin(upstream, resp.headers["Location"])
-                        self._send_bytes(handler, 302, "text/plain", b"", method, {"Location": self.local_url(dest)})
-                        return
-                    ct = resp.headers.get("Content-Type", "application/octet-stream")
-                    kind = _classify(upstream, ct)
-                    if method == "HEAD":
-                        cl = resp.headers.get("Content-Length")
-                        extra = {"Content-Length": cl} if cl else {}
-                        handler.send_response(code)
-                        handler.send_header("Content-Type", ct)
-                        for k, v in extra.items():
-                            handler.send_header(k, v)
-                        handler.send_header("Connection", "close")
-                        handler.end_headers()
-                        return
-                    if kind in ("HLS", "DASH"):
-                        raw = resp.read(MAX_PLAYLIST_BYTES + 1)
-                        if len(raw) > MAX_PLAYLIST_BYTES:
-                            self.failure = "재생 목록이 처리할 수 있는 크기를 초과했습니다."
-                            self._send_bytes(handler, 422, "text/plain", b"", method)
-                            return
-                        data = self._rewrite_playlist(raw.decode("utf-8", errors="replace"), upstream, kind)
-                        if data is None:
-                            self._send_bytes(handler, 422, "text/plain", b"", method)
-                            return
-                        self._send_bytes(handler, 200, ct, data, method)
-                        return
-                    if upstream in self.expected_key_urls:
-                        key_raw = resp.read(33)
-                        if len(key_raw) != 16:
-                            self.failure = "스트림의 구간 암호화 키를 확보하지 못했습니다. 영상을 구간별로 재생한 뒤 다시 시도해 주세요."
-                            self._send_bytes(handler, 422, "text/plain", b"", method)
-                            return
-                        self._send_bytes(handler, 200, "application/octet-stream", key_raw, method)
-                        return
-                    handler.send_response(code)
-                    handler.send_header("Content-Type", ct)
-                    cl = resp.headers.get("Content-Length")
-                    is_segment = upstream in self.segment_index
-                    if not is_segment and cl and cl.isdigit() and self.expected_bytes < 0 and not range_hdr:
-                        self.expected_bytes = int(cl)
-                    if cl:
-                        handler.send_header("Content-Length", cl)
-                    cr = resp.headers.get("Content-Range")
-                    if cr:
-                        handler.send_header("Content-Range", cr)
-                    handler.send_header("Connection", "close")
-                    handler.end_headers()
-                    while not self.closed:
-                        chunk = resp.read(131072)
-                        if not chunk:
-                            break
-                        handler.wfile.write(chunk)
-                        if not is_segment:
-                            with self._lock:
-                                self.transferred_bytes += len(chunk)
-                    if is_segment:
-                        with self._lock:
-                            self.completed_segments += 1
-                    return
-            except HTTPError as err:
-                if 300 <= err.code < 400 and err.headers and err.headers.get("Location"):
-                    dest = urljoin(upstream, err.headers["Location"])
+                conn, resp, key = self._open_upstream(
+                    upstream, method, range_hdr=range_hdr, timeout=timeout, force_fresh=(attempt > 0),
+                )
+                code = resp.status
+                loc = resp.getheader("Location")
+                if 300 <= code < 400 and loc:
+                    self._drain_and_finish(self.pool, key, conn, resp)
+                    dest = urljoin(upstream, loc)
                     try:
-                        loc = self.local_url(dest)
+                        local_dest = self.local_url(dest)
                     except ValueError:
                         self._send_bytes(handler, 502, "text/plain", b"", method)
                         return
-                    self._send_bytes(handler, 302, "text/plain", b"", method, {"Location": loc})
+                    self._send_bytes(handler, 302, "text/plain", b"", method, {"Location": local_dest})
                     return
-                if err.code in (429, 500, 502, 503, 504) and attempt + 1 < MAX_ATTEMPTS:
-                    last_code = err.code
+                if code in RETRYABLE_STATUSES and attempt + 1 < MAX_ATTEMPTS:
+                    retry_after = resp.getheader("Retry-After") if code == 429 else None
+                    last_code = code
+                    self._drain_and_finish(self.pool, key, conn, resp)
+                    if retry_after:
+                        time.sleep(_retry_delay(attempt + 1, retry_after))
                     continue
-                self._set_http_failure(err.code)
-                self._send_bytes(handler, err.code, "text/plain", b"", method)
+                if code >= 400:
+                    self._drain_and_finish(self.pool, key, conn, resp)
+                    self._set_http_failure(code)
+                    self._send_bytes(handler, code, "text/plain", b"", method)
+                    return
+
+                ct = resp.getheader("Content-Type") or "application/octet-stream"
+                kind = _classify(upstream, ct)
+                if method == "HEAD":
+                    cl = resp.getheader("Content-Length")
+                    self._drain_and_finish(self.pool, key, conn, resp)
+                    extra = {"Content-Length": cl} if cl else {}
+                    handler.send_response(code)
+                    handler.send_header("Content-Type", ct)
+                    for k, v in extra.items():
+                        handler.send_header(k, v)
+                    handler.send_header("Connection", "close")
+                    handler.end_headers()
+                    return
+                if kind in ("HLS", "DASH"):
+                    raw = resp.read(MAX_PLAYLIST_BYTES + 1)
+                    if len(raw) > MAX_PLAYLIST_BYTES:
+                        conn.close()
+                        self.failure = "재생 목록이 처리할 수 있는 크기를 초과했습니다."
+                        self._send_bytes(handler, 422, "text/plain", b"", method)
+                        return
+                    if resp.will_close:
+                        conn.close()
+                    else:
+                        self.pool.release(key, conn)
+                    data = self._rewrite_playlist(raw.decode("utf-8", errors="replace"), upstream, kind)
+                    if data is None:
+                        self._send_bytes(handler, 422, "text/plain", b"", method)
+                        return
+                    self._send_bytes(handler, 200, ct, data, method)
+                    return
+                if upstream in self.expected_key_urls:
+                    key_raw = resp.read(33)
+                    if resp.will_close or len(key_raw) > 16:
+                        conn.close()
+                    else:
+                        self.pool.release(key, conn)
+                    if len(key_raw) != 16:
+                        self.failure = "스트림의 구간 암호화 키를 확보하지 못했습니다. 영상을 구간별로 재생한 뒤 다시 시도해 주세요."
+                        self._send_bytes(handler, 422, "text/plain", b"", method)
+                        return
+                    self._send_bytes(handler, 200, "application/octet-stream", key_raw, method)
+                    return
+
+                cl = resp.getheader("Content-Length")
+                expected_len = int(cl) if cl and cl.isdigit() else -1
+                if 0 <= expected_len <= MAX_PREFETCH_BYTES:
+                    chunks = []
+                    total = 0
+                    while not self.closed:
+                        buf = resp.read(65536)
+                        if not buf:
+                            break
+                        total += len(buf)
+                        chunks.append(buf)
+                    if self.closed:
+                        conn.close()
+                        return
+                    if total != expected_len:
+                        conn.close()
+                        last_err = OSError("Incomplete upstream body")
+                        continue
+                    if resp.will_close:
+                        conn.close()
+                    else:
+                        self.pool.release(key, conn)
+                    body = b"".join(chunks)
+                    if expected_len > 0 and self.expected_bytes < 0 and not range_hdr:
+                        self.expected_bytes = expected_len
+                    cr = resp.getheader("Content-Range")
+                    extra = {"Content-Range": cr} if cr else None
+                    self._send_bytes(handler, code, ct, body, method, extra)
+                    with self._lock:
+                        self.transferred_bytes += len(body)
+                    return
+
+                # Large streamed file (e.g. progressive MP4): send headers once and resume via Range on drop
+                if cl and cl.isdigit() and self.expected_bytes < 0 and not range_hdr:
+                    self.expected_bytes = int(cl)
+                cr = resp.getheader("Content-Range")
+                accept_ranges = (resp.getheader("Accept-Ranges") or "").lower()
+                can_resume = (expected_len > 0) and (accept_ranges == "bytes" or code == 206)
+                base_offset = 0
+                if cr:
+                    cm = re.match(r"bytes\s+(\d+)-", cr, re.IGNORECASE)
+                    if cm:
+                        base_offset = int(cm.group(1))
+                elif range_hdr:
+                    rm = re.match(r"bytes=(\d+)-", range_hdr)
+                    if rm:
+                        base_offset = int(rm.group(1))
+
+                handler.send_response(code)
+                handler.send_header("Content-Type", ct)
+                if cl:
+                    handler.send_header("Content-Length", cl)
+                if cr:
+                    handler.send_header("Content-Range", cr)
+                handler.send_header("Connection", "close")
+                handler.end_headers()
+
+                bytes_sent = 0
+                resumes = 0
+                cur_conn, cur_resp, cur_key = conn, resp, key
+                conn = resp = key = None
+                while not self.closed:
+                    try:
+                        while not self.closed:
+                            chunk = cur_resp.read(131072)
+                            if not chunk:
+                                break
+                            handler.wfile.write(chunk)
+                            bytes_sent += len(chunk)
+                            with self._lock:
+                                self.transferred_bytes += len(chunk)
+                        if self.closed or expected_len < 0 or bytes_sent >= expected_len:
+                            if cur_resp is not None and not cur_resp.will_close and not self.closed:
+                                self.pool.release(cur_key, cur_conn)
+                            elif cur_conn is not None:
+                                cur_conn.close()
+                            return
+                        if cur_conn is not None:
+                            cur_conn.close()
+                    except (http.client.HTTPException, TimeoutError) as stream_err:
+                        if cur_conn is not None:
+                            try:
+                                cur_conn.close()
+                            except Exception:
+                                pass
+                        last_err = stream_err
+                    except OSError:
+                        # Local client (FFmpeg) closed or upstream socket broke
+                        if cur_conn is not None:
+                            try:
+                                cur_conn.close()
+                            except Exception:
+                                pass
+                        if not can_resume or resumes >= 4:
+                            return
+                    if not can_resume or resumes >= 4 or self.closed:
+                        return
+                    resumes += 1
+                    time.sleep(_retry_delay(resumes))
+                    resume_range = f"bytes={base_offset + bytes_sent}-{base_offset + expected_len - 1}"
+                    try:
+                        cur_conn, cur_resp, cur_key = self._open_upstream(
+                            upstream, "GET", range_hdr=resume_range, timeout=25, force_fresh=True,
+                        )
+                        if cur_resp.status != 206:
+                            cur_conn.close()
+                            return
+                    except (http.client.HTTPException, OSError, TimeoutError):
+                        if cur_conn is not None:
+                            try:
+                                cur_conn.close()
+                            except Exception:
+                                pass
+                        return
                 return
-            except (URLError, OSError, TimeoutError) as err:
+            except (http.client.HTTPException, OSError, TimeoutError) as err:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
                 last_err = err
                 continue
 
@@ -552,37 +1005,7 @@ class MediaRelay:
             self._send_bytes(handler, last_code or 502, "text/plain", b"", method)
 
     def _narrow_master(self, lines, upstream):
-        if self.selected_variant:
-            out = []
-            matched = False
-            i = 0
-            while i < len(lines):
-                line = lines[i]
-                if line.startswith("#EXT-X-STREAM-INF:"):
-                    nxt = i + 1
-                    while nxt < len(lines) and not lines[nxt].strip():
-                        nxt += 1
-                    if nxt < len(lines) and not lines[nxt].startswith("#"):
-                        resolved = urljoin(upstream, lines[nxt].strip())
-                        if resolved == self.selected_variant:
-                            out.append(line)
-                            out.append(lines[nxt])
-                            matched = True
-                        i = nxt + 1
-                        continue
-                out.append(line)
-                i += 1
-            if matched:
-                return out
-
-        has_media = any(l.startswith("#EXT-X-MEDIA:") for l in lines)
-        if has_media:
-            return lines
-        headers = []
-        best_inf = None
-        best_uri = None
-        best_bw = -1
-        count = 0
+        variants = []
         i = 0
         while i < len(lines):
             line = lines[i]
@@ -591,21 +1014,66 @@ class MediaRelay:
                 while nxt < len(lines) and not lines[nxt].strip():
                     nxt += 1
                 if nxt < len(lines) and not lines[nxt].startswith("#"):
-                    count += 1
+                    resolved = urljoin(upstream, lines[nxt].strip())
                     m = HLS_BW_RE.search(line)
                     bw = int(m.group(1)) if m else 0
-                    if bw >= best_bw:
-                        best_bw = bw
-                        best_inf = line
-                        best_uri = lines[nxt]
+                    variants.append((i, nxt, line, lines[nxt], resolved, bw))
                     i = nxt + 1
                     continue
-            elif count == 0 and line.strip():
-                headers.append(line)
             i += 1
-        if count >= 2 and best_inf and best_uri:
-            return [*headers, best_inf, best_uri]
-        return lines
+
+        if not variants:
+            return lines
+
+        chosen = None
+        if self.selected_variant:
+            for v in variants:
+                if v[4] == self.selected_variant:
+                    chosen = v
+                    break
+        if chosen is None:
+            if len(variants) < 2:
+                return lines
+            chosen = max(variants, key=lambda v: v[5])
+
+        chosen_attrs = _parse_hls_attrs(chosen[2])
+        want_audio = chosen_attrs.get("AUDIO", "")
+        want_video = chosen_attrs.get("VIDEO", "")
+        want_subs = chosen_attrs.get("SUBTITLES", "")
+
+        out = []
+        i = 0
+        while i < len(lines):
+            line = lines[i]
+            if line.startswith("#EXT-X-STREAM-INF:"):
+                nxt = i + 1
+                while nxt < len(lines) and not lines[nxt].strip():
+                    nxt += 1
+                if nxt < len(lines) and not lines[nxt].startswith("#"):
+                    if i == chosen[0]:
+                        out.append(chosen[2])
+                        out.append(chosen[3])
+                    i = nxt + 1
+                    continue
+            elif line.startswith("#EXT-X-MEDIA:"):
+                ma = _parse_hls_attrs(line)
+                mtype = ma.get("TYPE", "").upper()
+                gid = ma.get("GROUP-ID", "")
+                if mtype == "AUDIO" and want_audio and gid != want_audio:
+                    i += 1
+                    continue
+                if mtype == "VIDEO" and want_video and gid != want_video:
+                    i += 1
+                    continue
+                if mtype == "SUBTITLES" and want_subs and gid != want_subs:
+                    i += 1
+                    continue
+                out.append(line)
+                i += 1
+                continue
+            out.append(line)
+            i += 1
+        return out
 
     def _rewrite_hls_key(self, line, upstream, allow_fallback=True):
         iv_match = HLS_IV_RE.search(line)
@@ -640,6 +1108,7 @@ class MediaRelay:
                         distinct_keys.add(urljoin(upstream, km.group(2).strip()))
             allow_fallback = len(distinct_keys) <= 1
             segments = [] if not is_master else None
+            map_uris = [] if not is_master else None
             out = []
             for line in lines:
                 if line.startswith("#EXT-X-KEY:"):
@@ -649,16 +1118,20 @@ class MediaRelay:
                         return None
                     out.append(self._rewrite_hls_key(line, upstream, allow_fallback=allow_fallback))
                 elif line.startswith("#"):
+                    is_map = line.startswith("#EXT-X-MAP:")
                     def repl_tag(m):
                         try:
-                            return m.group(1) + self.local_url(urljoin(upstream, m.group(2).strip())) + m.group(3)
+                            resolved = urljoin(upstream, m.group(2).strip())
+                            if is_map and map_uris is not None:
+                                map_uris.append(resolved)
+                            return m.group(1) + self.local_url(resolved) + m.group(3)
                         except ValueError:
                             return m.group(0)
                     out.append(HLS_URI_RE.sub(repl_tag, line))
                 elif line.strip():
                     resolved = urljoin(upstream, line.strip())
                     try:
-                        rewritten = self.local_url(resolved)
+                        rewritten = self._local_segment_url(resolved) if segments is not None else self.local_url(resolved)
                         if segments is not None:
                             segments.append(resolved)
                         out.append(rewritten)
@@ -666,6 +1139,11 @@ class MediaRelay:
                         out.append(line)
                 else:
                     out.append(line)
+            if map_uris:
+                with self._lock:
+                    for mu in map_uris:
+                        if mu not in self.prefetch_cache and not self.closed:
+                            self.prefetch_cache[mu] = self.prefetcher.submit(self._fetch_buffered_cached, None, mu)
             if segments:
                 dur = 0.0
                 for raw_line in text.splitlines():
@@ -675,15 +1153,17 @@ class MediaRelay:
                             dur += float(m.group(1))
                         except ValueError:
                             pass
-                if dur > 0:
-                    self.playlist_duration_sec = dur
-                self.total_segments = len(segments)
-                idx_map = {}
-                for idx, seg in enumerate(segments):
-                    idx_map.setdefault(seg, idx)
-                self.segment_order = segments
-                self.segment_index = idx_map
-                self._schedule_prefetch(0)
+                with self._lock:
+                    if dur > self.playlist_duration_sec:
+                        self.playlist_duration_sec = dur
+                    self._playlist_seq += 1
+                    pid = self._playlist_seq
+                    self.playlist_segments[pid] = segments
+                    self.playlist_cursors[pid] = 0
+                    self.total_segments += len(segments)
+                    for idx, seg in enumerate(segments):
+                        self.segment_lookup.setdefault(seg, (pid, idx))
+                self._schedule_prefetch(pid, 0)
             return ("\n".join(out) + "\n").encode("utf-8")
 
         if "<!DOCTYPE" in text or "<ContentProtection" in text:
@@ -732,7 +1212,7 @@ def download(message, output_dir, ffmpeg, ffprobe, on_progress=None, cancel_even
             cmd = [
                 ffmpeg, "-nostdin", "-hide_banner", "-y", "-xerror", "-loglevel", "warning",
                 "-nostats", "-progress", "pipe:1",
-                "-protocol_whitelist", "http,tcp,crypto", "-rw_timeout", "25000000",
+                "-protocol_whitelist", "http,tcp,crypto", "-rw_timeout", "90000000",
             ]
             if kind == "HLS":
                 cmd.extend(["-allowed_extensions", "ALL"])
@@ -814,6 +1294,10 @@ def download(message, output_dir, ffmpeg, ffprobe, on_progress=None, cancel_even
 
             proc.wait()
             err_thread.join(timeout=3)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
             if cancel_event is not None and cancel_event.is_set():
                 raise ValueError("저장을 취소했습니다.")
             if proc.returncode != 0:

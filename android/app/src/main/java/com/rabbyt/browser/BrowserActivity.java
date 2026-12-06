@@ -1190,12 +1190,12 @@ public final class BrowserActivity extends Activity {
                     try { proxy.postMessage("{\"type\":\"restoreSeek\"}"); } catch (RuntimeException ignored) { }
                     return;
                 }
-                while (index[0] < totalMissing && capture.hasExactKey(missing.get(index[0]).uri)) {
+                while (index[0] < totalMissing && capture.hasExactKey(missing.get(index[0]))) {
                     index[0]++;
                     stepTicks[0] = 0;
                     seekSent[0] = false;
                 }
-                if (index[0] >= totalMissing) {
+                if (index[0] >= totalMissing || capture.isDirectOnlyKeys(missing)) {
                     try { proxy.postMessage("{\"type\":\"restoreSeek\"}"); } catch (RuntimeException ignored) { }
                     enqueueDownloadNow(source, qualityLabel, durationSec);
                     return;
@@ -1213,23 +1213,29 @@ public final class BrowserActivity extends Activity {
                         enqueueDownloadNow(source, qualityLabel, durationSec);
                         return;
                     }
-                    handler.postDelayed(this, 180L);
+                    handler.postDelayed(this, 200L);
                     return;
                 }
                 stepTicks[0]++;
-                if (stepTicks[0] == 12) {
+                double nudge1 = kp.spanSec > 2.0 ? Math.min(3.0, kp.spanSec * 0.25) : 1.5;
+                double nudge2 = kp.spanSec > 4.0 ? Math.min(7.0, kp.spanSec * 0.5) : 3.0;
+                if (stepTicks[0] == 15) {
                     try {
-                        proxy.postMessage(String.format(Locale.ROOT, "{\"type\":\"seekKey\",\"time\":%.2f}", kp.seekSec + 2.0));
+                        proxy.postMessage(String.format(Locale.ROOT, "{\"type\":\"seekKey\",\"time\":%.2f}", kp.seekSec + nudge1));
+                    } catch (RuntimeException ignored) { }
+                } else if (stepTicks[0] == 34) {
+                    try {
+                        proxy.postMessage(String.format(Locale.ROOT, "{\"type\":\"seekKey\",\"time\":%.2f}", kp.seekSec + nudge2));
                     } catch (RuntimeException ignored) { }
                 }
-                if (stepTicks[0] >= 26) {
+                if (stepTicks[0] >= 65) {
                     index[0]++;
                     stepTicks[0] = 0;
                     seekSent[0] = false;
                     handler.post(this);
                     return;
                 }
-                handler.postDelayed(this, 180L);
+                handler.postDelayed(this, 200L);
             }
         };
         handler.post(step);

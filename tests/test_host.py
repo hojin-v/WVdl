@@ -132,6 +132,95 @@ class HostTest(unittest.TestCase):
             self.assertNotIn("/__key__/", key_urls[1])
             self.assertIn("https://cdn.example.test/v/session?p=1", relay.expected_key_urls)
 
+    def test_relay_narrows_audio_group_and_aliases_disguised_segments_and_retries_transient_errors(self):
+        # 1. Master playlist with multiple AUDIO groups keeps only the matching group
+        master = (
+            "#EXTM3U\n"
+            "#EXT-X-VERSION:6\n"
+            '#EXT-X-MEDIA:NAME="Audio",TYPE=AUDIO,GROUP-ID="audio-32000",AUTOSELECT=YES,URI="/a/32.m3u8"\n'
+            '#EXT-X-MEDIA:NAME="Audio",TYPE=AUDIO,GROUP-ID="audio-128000",AUTOSELECT=YES,URI="/a/128.m3u8"\n'
+            '#EXT-X-STREAM-INF:BANDWIDTH=200000,RESOLUTION=498x270,AUDIO="audio-32000"\n'
+            "/v/270.m3u8\n"
+            '#EXT-X-STREAM-INF:BANDWIDTH=1400000,RESOLUTION=1288x696,AUDIO="audio-128000"\n'
+            "/v/696.m3u8\n"
+        )
+        msg = {
+            "url": "https://cdn.example.test/pl/master.m3u8",
+            "kind": "HLS",
+            "selected_variant": "https://cdn.example.test/v/696.m3u8",
+            "captured_playlists": {
+                "https://cdn.example.test/pl/master.m3u8": {
+                    "body": master,
+                    "content_type": "application/vnd.apple.mpegurl",
+                    "kind": "HLS",
+                }
+            },
+        }
+        with MediaRelay(msg, http_url(msg["url"])) as relay:
+            rewritten = urlopen(relay.local_url(msg["url"]), timeout=5).read().decode("utf-8")
+            self.assertIn("audio-128000", rewritten)
+            self.assertNotIn("audio-32000", rewritten)
+            self.assertIn("/v/696.m3u8", rewritten)
+            self.assertNotIn("/v/270.m3u8", rewritten)
+
+        # 2. Disguised segment extensions (.css/.svg) are aliased to .ts and survive 522/truncation retries
+        payload = b"G" + b"\x00" * 187 * 8
+        attempts = {"count": 0}
+
+        class FlakyHandler(SimpleHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/seg0.css":
+                    attempts["count"] += 1
+                    if attempts["count"] == 1:
+                        self.send_response(522)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    if attempts["count"] == 2:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/css")
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self.wfile.write(payload[:100])  # truncated body drop
+                        self.close_connection = True
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/css")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                self.send_error(404)
+
+            def log_message(self, format, *args):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), FlakyHandler) as flaky:
+            t = threading.Thread(target=flaky.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{flaky.server_port}"
+                pl_url = f"{base}/v.html"
+                pl_body = f"#EXTM3U\n#EXTINF:1.0,\n{base}/seg0.css\n#EXT-X-ENDLIST\n"
+                msg2 = {
+                    "url": pl_url,
+                    "kind": "HLS",
+                    "captured_playlists": {
+                        pl_url: {"body": pl_body, "content_type": "application/vnd.apple.mpegurl", "kind": "HLS"},
+                    },
+                }
+                with MediaRelay(msg2, http_url(pl_url)) as relay:
+                    rewritten = urlopen(relay.local_url(pl_url), timeout=10).read().decode("utf-8")
+                    seg_lines = [l for l in rewritten.splitlines() if l.startswith("http://")]
+                    self.assertEqual(1, len(seg_lines))
+                    self.assertTrue(seg_lines[0].endswith(".ts"))
+                    got = urlopen(seg_lines[0], timeout=15).read()
+                    self.assertEqual(payload, got)
+                    self.assertGreaterEqual(attempts["count"], 3)
+            finally:
+                flaky.shutdown()
+                t.join()
+
 
 class FixtureServer(SimpleHTTPRequestHandler):
     extensions_map = {**SimpleHTTPRequestHandler.extensions_map, ".m3u8": "application/vnd.apple.mpegurl", ".mpd": "application/dash+xml"}

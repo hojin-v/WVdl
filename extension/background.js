@@ -426,28 +426,40 @@ async function harvestRotatingKeys(tabId, st, targetUrl, selectedVariant) {
   const schedule = parseHlsKeySchedule(playlistHref, entry.body);
   if (schedule.length <= 1) return;
 
-  let anyDirect = false;
-  let anyClient = false;
-  const missing = [];
-  for (const kp of schedule) {
-    const path = originAndPath(kp.uri);
-    if (st.keys.directPaths?.has(path)) anyDirect = true;
-    if (st.keys.clientPaths?.has(path)) anyClient = true;
-    if (!Object.hasOwn(st.keys.by_uri, kp.uri)) missing.push(kp);
-  }
-  if (!missing.length || !anyClient || (anyDirect && !anyClient)) return;
+  const hasCapturedKey = (kp) => Object.hasOwn(st.keys.by_uri, kp.uri)
+    || (Boolean(kp.iv) && Object.hasOwn(st.keys.by_iv, kp.iv));
+  const isDirectOnly = () => {
+    let direct = false;
+    let client = false;
+    for (const kp of schedule) {
+      const path = originAndPath(kp.uri);
+      if (st.keys.directPaths?.has(path)) direct = true;
+      if (st.keys.clientPaths?.has(path)) client = true;
+    }
+    return direct && !client;
+  };
+
+  if (isDirectOnly()) return;
+  const missing = schedule.filter((kp) => !hasCapturedKey(kp));
+  if (!missing.length) return;
 
   const opts = Number.isInteger(entry.frameId) ? { frameId: entry.frameId } : {};
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   try {
     for (const kp of missing) {
-      if (Object.hasOwn(st.keys.by_uri, kp.uri)) continue;
+      if (hasCapturedKey(kp)) continue;
+      if (isDirectOnly()) break;
+      const span = Number(kp.spanSec) || 0;
+      const nudge1 = span > 2 ? Math.min(3, span * 0.25) : 1.5;
+      const nudge2 = span > 4 ? Math.min(7, span * 0.5) : 3.0;
       await chrome.tabs.sendMessage(tabId, { command: "seekKey", time: kp.seekSec }, opts).catch(() => {});
-      for (let tick = 0; tick < 25; tick++) {
-        await sleep(180);
-        if (Object.hasOwn(st.keys.by_uri, kp.uri)) break;
-        if (tick === 11) {
-          await chrome.tabs.sendMessage(tabId, { command: "seekKey", time: kp.seekSec + 2 }, opts).catch(() => {});
+      for (let tick = 0; tick < 65; tick++) {
+        await sleep(200);
+        if (hasCapturedKey(kp) || isDirectOnly()) break;
+        if (tick === 15) {
+          await chrome.tabs.sendMessage(tabId, { command: "seekKey", time: kp.seekSec + nudge1 }, opts).catch(() => {});
+        } else if (tick === 34) {
+          await chrome.tabs.sendMessage(tabId, { command: "seekKey", time: kp.seekSec + nudge2 }, opts).catch(() => {});
         }
       }
     }

@@ -24,6 +24,7 @@ final class MediaCatalog {
     private static final Pattern HLS_BW = Pattern.compile("\\bBANDWIDTH=(\\d+)", Pattern.CASE_INSENSITIVE);
     private static final Pattern HLS_FPS = Pattern.compile("\\bFRAME-RATE=([0-9.]+)", Pattern.CASE_INSENSITIVE);
     private static final Pattern HLS_EXTINF = Pattern.compile("^#EXTINF:([0-9.]+)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern HLS_MEDIA_URI = Pattern.compile("\\bURI=\"([^\"]+)\"");
     private static final Pattern AD_CHUNK_MP4 = Pattern.compile(
             "(?:(?:^|/)_?[0-9]+_[A-Za-z0-9_-]+_[0-9]{10}\\.mp4|-noaudio/|/fh_heatmap_preview|300x250|300x100)",
             Pattern.CASE_INSENSITIVE);
@@ -263,12 +264,14 @@ final class MediaCatalog {
             }
         }
 
-        // If this is a master playlist, absorb any previously seen child variant items.
+        // If this is a master playlist, absorb any previously seen child variant or media track items.
         double absorbedDuration = parsedDuration;
         int absorbedW = 0;
         int absorbedH = 0;
+        List<Uri> mediaTrackUris = ("HLS".equals(kind) && !parsedVariants.isEmpty())
+                ? parseMasterMediaUris(uri, body) : List.of();
         if (!parsedVariants.isEmpty()) {
-            Set<Uri> childUris = new HashSet<>();
+            Set<Uri> childUris = new HashSet<>(mediaTrackUris);
             for (QualityOption q : parsedVariants) {
                 childUris.add(q.uri);
                 if (!q.selectedVariant.isEmpty()) {
@@ -316,6 +319,7 @@ final class MediaCatalog {
                     if (sv != null) { item.memberUris.add(sv); }
                 }
             }
+            item.memberUris.addAll(mediaTrackUris);
         }
         applyKnownVideoMeta(item);
         return item;
@@ -476,6 +480,20 @@ final class MediaCatalog {
         result.sort(Comparator.comparingInt((QualityOption q) -> q.height).reversed()
                 .thenComparing(Comparator.comparingLong((QualityOption q) -> q.bandwidth).reversed()));
         return result;
+    }
+
+    static List<Uri> parseMasterMediaUris(Uri masterUri, String body) {
+        if (masterUri == null || body == null || !body.contains("#EXT-X-MEDIA:")) { return List.of(); }
+        Set<Uri> out = new HashSet<>();
+        for (String rawLine : body.split("\\R")) {
+            String line = rawLine.trim();
+            if (!line.startsWith("#EXT-X-MEDIA:")) { continue; }
+            Matcher m = HLS_MEDIA_URI.matcher(line);
+            if (!m.find()) { continue; }
+            Uri resolved = resolve(masterUri, m.group(1).trim());
+            if (resolved != null) { out.add(resolved); }
+        }
+        return new ArrayList<>(out);
     }
 
     static double parseMediaDuration(String body) {

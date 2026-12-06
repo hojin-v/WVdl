@@ -100,6 +100,31 @@ test("extract rotating HLS key schedule and ignore preview gif thumbnails", () =
   assert.equal(schedule.length, 2);
   assert.equal(schedule[0].uri, "https://cdn.example/v/session?p=0");
   assert.equal(schedule[0].seekSec, 0.5);
+  assert.equal(schedule[0].spanSec, 20);
   assert.equal(schedule[1].uri, "https://cdn.example/v/session?p=1");
   assert.equal(schedule[1].seekSec, 20.5);
+  assert.equal(schedule[1].spanSec, 10);
+});
+
+test("absorb EXT-X-MEDIA audio playlists into master item memberUrls", () => {
+  const masterUrl = "https://video.twimg.com/amplify_video/1/pl/master.m3u8?v=cfc";
+  const masterBody = [
+    "#EXTM3U",
+    '#EXT-X-MEDIA:NAME="Audio",TYPE=AUDIO,GROUP-ID="audio-128000",AUTOSELECT=YES,URI="/amplify_video/1/pl/mp4a/128000/a.m3u8"',
+    '#EXT-X-STREAM-INF:BANDWIDTH=1400000,RESOLUTION=1288x696,AUDIO="audio-128000"',
+    "/amplify_video/1/pl/avc1/1288x696/v.m3u8",
+  ].join("\n");
+  const audioBody = "#EXTM3U\n#EXTINF:3.0,\nseg0.m4s\n#EXTINF:3.0,\nseg1.m4s\n";
+  let seq = 1;
+  const nextId = () => `m${seq++}`;
+  let state = upsertPlaylistItem([], { url: masterUrl, kind: "HLS", referrer: "https://x.com/u/status/1", body: masterBody, nextId });
+  state = upsertPlaylistItem(state.items, {
+    url: "https://video.twimg.com/amplify_video/1/pl/mp4a/128000/a.m3u8",
+    kind: "HLS",
+    referrer: "https://x.com/u/status/1",
+    body: audioBody,
+    nextId,
+  });
+  assert.equal(state.items.length, 1);
+  assert.equal(state.items[0].durationSec, 6);
 });

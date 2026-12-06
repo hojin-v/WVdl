@@ -196,7 +196,7 @@ final class MediaSaver {
     private static List<String> arguments(String address, String kind, File output) {
         List<String> args = new ArrayList<>();
         args.addAll(List.of("-nostdin", "-hide_banner", "-y", "-xerror", "-loglevel", "warning",
-                "-protocol_whitelist", "http,tcp,crypto", "-rw_timeout", "25000000"));
+                "-protocol_whitelist", "http,tcp,crypto", "-rw_timeout", "90000000"));
         if ("HLS".equals(kind)) {
             args.addAll(List.of("-allowed_extensions", "ALL"));
         }

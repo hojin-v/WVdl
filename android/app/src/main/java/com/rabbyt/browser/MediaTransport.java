@@ -30,6 +30,9 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
@@ -40,14 +43,31 @@ final class MediaTransport implements AutoCloseable {
     private static final Pattern HLS_URI = Pattern.compile("(\\b(?:[A-Z0-9-]*URI)=\")([^\"]+)(\")");
     private static final Pattern HLS_IV = Pattern.compile("\\bIV=([^,\\s]+)", Pattern.CASE_INSENSITIVE);
     private static final Pattern HLS_BANDWIDTH = Pattern.compile("\\bBANDWIDTH=(\\d+)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern HLS_ATTR = Pattern.compile("\\b([A-Z0-9-]+)=(\"[^\"]*\"|[^,\\s]+)");
+    private static final Pattern CONTENT_RANGE_START = Pattern.compile("bytes\\s+(\\d+)-", Pattern.CASE_INSENSITIVE);
+    private static final Pattern RANGE_START = Pattern.compile("bytes=(\\d+)-");
     private static final Pattern DASH_URI = Pattern.compile(
             "(<BaseURL(?:\\s[^>]*)?>)([^<]+)(</BaseURL>)|"
                     + "(\\b(?:media|initialization|sourceURL|href)=[\"'])([^\"']+)([\"'])");
     private static final int ENCODING_FLAGS = Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING;
-    private static final int MAX_ATTEMPTS = 3;
-    private static final int PREFETCH_THREADS = 10;
-    private static final int PREFETCH_AHEAD = 12;
+    private static final int MAX_ATTEMPTS = 5;
+    private static final int[] ATTEMPT_READ_TIMEOUTS_MS = {12_000, 15_000, 20_000, 25_000, 25_000};
+    private static final long[] ATTEMPT_BACKOFF_MS = {250L, 600L, 1_200L, 2_000L};
+    private static final long HEDGE_WAIT_MS = 12_000L;
+    private static final int PREFETCH_THREADS = 14;
+    private static final int PREFETCH_AHEAD = 28;
+    private static final int MIN_PREFETCH_AHEAD = 6;
     private static final int MAX_PREFETCH_BYTES = 16 * 1024 * 1024;
+    private static final long MAX_PREFETCH_CACHE_BYTES = 36L * 1024 * 1024;
+    private static final Set<String> STANDARD_HLS_EXTS = Set.of(
+            "ts", "m2ts", "mp4", "m4s", "m4a", "m4v", "aac", "ac3", "ec3", "mp3", "fmp4", "cmfv", "cmfa");
+
+    static {
+        try {
+            System.setProperty("http.keepAlive", "true");
+            System.setProperty("http.maxConnections", "24");
+        } catch (SecurityException ignored) { }
+    }
 
     private static final class Prefetched {
         final int code;
@@ -63,23 +83,39 @@ final class MediaTransport implements AutoCloseable {
         }
     }
 
+    private static final class SegmentLoc {
+        final int playlistId;
+        final int index;
+
+        SegmentLoc(int playlistId, int index) {
+            this.playlistId = playlistId;
+            this.index = index;
+        }
+    }
+
     private final ServerSocket server;
     private final String secret = UUID.randomUUID().toString();
-    private final ExecutorService workers = Executors.newFixedThreadPool(6);
+    private final ExecutorService workers = Executors.newFixedThreadPool(8);
     private final ExecutorService prefetcher = Executors.newFixedThreadPool(PREFETCH_THREADS);
     private final Set<Socket> clients = ConcurrentHashMap.newKeySet();
     private final ConcurrentHashMap<String, byte[]> inlineKeys = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Uri> segmentAliases = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Uri, CompletableFuture<Prefetched>> prefetchCache = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Uri, Integer> prefetchSizes = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Integer, List<Uri>> playlistSegments = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Integer, AtomicInteger> playlistCursors = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Uri, SegmentLoc> segmentLookup = new ConcurrentHashMap<>();
     private final Set<Uri> expectedKeyUris = ConcurrentHashMap.newKeySet();
     private final AtomicInteger keyCounter = new AtomicInteger();
+    private final AtomicInteger segCounter = new AtomicInteger();
+    private final AtomicInteger playlistCounter = new AtomicInteger();
+    private final AtomicLong cachedBytes = new AtomicLong();
     private final String userAgent;
     private final String referrer;
     private final String selectedVariant;
     private final MediaCapture.Snapshot capture;
-    private volatile List<Uri> segmentOrder = List.of();
-    private volatile Map<Uri, Integer> segmentIndex = Map.of();
     private volatile double playlistDurationSec;
-    private volatile int totalSegments;
+    private final AtomicInteger totalSegments = new AtomicInteger();
     private final AtomicInteger completedSegments = new AtomicInteger();
     private volatile long expectedBytes = -1;
     private final AtomicLong transferredBytes = new AtomicLong();
@@ -106,6 +142,25 @@ final class MediaTransport implements AutoCloseable {
                 + (path == null || path.isEmpty() ? "/" : path) + (query == null ? "" : "?" + query);
     }
 
+    private String localSegmentUrl(Uri target) {
+        String path = target.getPath();
+        String ext = "";
+        if (path != null) {
+            int slash = path.lastIndexOf('/');
+            String tail = slash >= 0 ? path.substring(slash + 1) : path;
+            int dot = tail.lastIndexOf('.');
+            if (dot >= 0 && dot + 1 < tail.length()) {
+                ext = tail.substring(dot + 1).toLowerCase(Locale.ROOT);
+            }
+        }
+        if (STANDARD_HLS_EXTS.contains(ext)) {
+            return localUrl(target);
+        }
+        String sid = "s" + segCounter.incrementAndGet() + ".ts";
+        segmentAliases.put(sid, target);
+        return "http://127.0.0.1:" + server.getLocalPort() + "/" + secret + "/__seg__/" + sid;
+    }
+
     private String localKeyUrl(byte[] keyBytes) {
         String id = "k" + keyCounter.incrementAndGet();
         inlineKeys.put(id, keyBytes);
@@ -114,7 +169,7 @@ final class MediaTransport implements AutoCloseable {
 
     String failure() { return failure; }
     double playlistDurationSec() { return playlistDurationSec; }
-    int totalSegments() { return totalSegments; }
+    int totalSegments() { return totalSegments.get(); }
     int completedSegments() { return completedSegments.get(); }
     long expectedBytes() { return expectedBytes; }
     long transferredBytes() { return transferredBytes.get(); }
@@ -139,7 +194,7 @@ final class MediaTransport implements AutoCloseable {
 
     private void serve(Socket client) {
         try (client) {
-            client.setSoTimeout(30_000);
+            client.setSoTimeout(95_000);
             InputStream input = new BufferedInputStream(client.getInputStream());
             OutputStream output = new BufferedOutputStream(client.getOutputStream());
             String[] request = line(input).split(" ", 3);
@@ -179,6 +234,13 @@ final class MediaTransport implements AutoCloseable {
     }
 
     private Uri upstreamUri(String path) {
+        String segPrefix = "/" + secret + "/__seg__/";
+        if (path.startsWith(segPrefix)) {
+            String sid = path.substring(segPrefix.length());
+            int q = sid.indexOf('?');
+            if (q >= 0) { sid = sid.substring(0, q); }
+            return segmentAliases.get(sid);
+        }
         String[] parts = path.split("/", 4);
         if (parts.length != 4 || !parts[1].equals(secret)) { return null; }
         try {
@@ -189,25 +251,38 @@ final class MediaTransport implements AutoCloseable {
         }
     }
 
-    private void schedulePrefetch(int fromIndex) {
+    private void releaseCachedSize(Uri uri) {
+        Integer sz = prefetchSizes.remove(uri);
+        if (sz != null && sz > 0) {
+            cachedBytes.addAndGet(-sz);
+        }
+    }
+
+    private void schedulePrefetch(int playlistId, int fromIndex) {
         if (closed) { return; }
-        List<Uri> order = segmentOrder;
-        Map<Uri, Integer> indexMap = segmentIndex;
-        if (order.isEmpty()) { return; }
+        List<Uri> order = playlistSegments.get(playlistId);
+        AtomicInteger cursorRef = playlistCursors.get(playlistId);
+        if (order == null || order.isEmpty() || cursorRef == null) { return; }
+        int cursor = cursorRef.accumulateAndGet(fromIndex, Math::max);
         for (Uri cached : prefetchCache.keySet()) {
-            Integer pos = indexMap.get(cached);
-            if (pos != null && pos < fromIndex - 1) {
+            SegmentLoc loc = segmentLookup.get(cached);
+            if (loc != null && loc.playlistId == playlistId && loc.index < cursor - 1) {
                 CompletableFuture<Prefetched> old = prefetchCache.remove(cached);
+                releaseCachedSize(cached);
                 if (old != null) { old.cancel(true); }
             }
         }
-        int end = Math.min(order.size(), fromIndex + PREFETCH_AHEAD);
-        for (int i = Math.max(0, fromIndex); i < end && !closed; i++) {
+        int end = Math.min(order.size(), cursor + PREFETCH_AHEAD);
+        int minEnd = Math.min(order.size(), cursor + MIN_PREFETCH_AHEAD);
+        for (int i = Math.max(0, cursor); i < end && !closed; i++) {
+            if (i >= minEnd && cachedBytes.get() >= MAX_PREFETCH_CACHE_BYTES) {
+                break;
+            }
             Uri seg = order.get(i);
             prefetchCache.computeIfAbsent(seg, uri -> {
                 if (closed) { return CompletableFuture.completedFuture(null); }
                 try {
-                    return CompletableFuture.supplyAsync(() -> fetchBuffered(uri), prefetcher);
+                    return CompletableFuture.supplyAsync(() -> fetchBufferedCached(playlistId, uri), prefetcher);
                 } catch (RuntimeException rejected) {
                     return CompletableFuture.completedFuture(null);
                 }
@@ -215,13 +290,30 @@ final class MediaTransport implements AutoCloseable {
         }
     }
 
-    private HttpURLConnection openUpstream(Uri upstream, String method, String range) throws IOException {
+    private Prefetched fetchBufferedCached(int playlistId, Uri upstream) {
+        Prefetched result = fetchBuffered(upstream, false);
+        if (result != null && result.body != null && !closed && prefetchCache.containsKey(upstream)) {
+            int size = result.body.length;
+            Integer prev = prefetchSizes.put(upstream, size);
+            cachedBytes.addAndGet(size - (prev == null ? 0 : prev));
+        }
+        if (!closed && playlistId > 0) {
+            AtomicInteger cursorRef = playlistCursors.get(playlistId);
+            if (cursorRef != null) {
+                schedulePrefetch(playlistId, cursorRef.get());
+            }
+        }
+        return result;
+    }
+
+    private HttpURLConnection openUpstream(Uri upstream, String method, String range, int readTimeoutMs, boolean forceClose) throws IOException {
         HttpURLConnection connection = (HttpURLConnection) new URL(upstream.toString()).openConnection();
-        connection.setConnectTimeout(15_000);
-        connection.setReadTimeout(25_000);
+        connection.setConnectTimeout(12_000);
+        connection.setReadTimeout(readTimeoutMs);
         connection.setInstanceFollowRedirects(false);
         connection.setRequestMethod(method);
         connection.setRequestProperty("Accept-Encoding", "identity");
+        connection.setRequestProperty("Connection", forceClose ? "close" : "keep-alive");
         connection.setRequestProperty("User-Agent", userAgent);
         String referer = MediaSource.referrer(referrer, upstream);
         if (!referer.isEmpty()) {
@@ -240,25 +332,83 @@ final class MediaTransport implements AutoCloseable {
         return connection;
     }
 
-    private Prefetched fetchBuffered(Uri upstream) {
+    private static void drainQuietly(HttpURLConnection connection) {
+        if (connection == null) { return; }
+        try {
+            InputStream stream = connection.getErrorStream();
+            if (stream == null) {
+                try { stream = connection.getInputStream(); } catch (IOException ignored) { }
+            }
+            if (stream != null) {
+                try (InputStream s = stream) {
+                    byte[] skip = new byte[4096];
+                    int total = 0;
+                    while (total < 65536) {
+                        int r = s.read(skip);
+                        if (r == -1) { break; }
+                        total += r;
+                    }
+                    if (total >= 65536) { connection.disconnect(); }
+                }
+            }
+        } catch (IOException ignored) {
+            connection.disconnect();
+        }
+    }
+
+    private static long retryDelayMs(int attempt, String retryAfter) {
+        long base = ATTEMPT_BACKOFF_MS[Math.min(Math.max(0, attempt - 1), ATTEMPT_BACKOFF_MS.length - 1)];
+        if (retryAfter != null && !retryAfter.isEmpty()) {
+            try {
+                long raMs = Math.round(Double.parseDouble(retryAfter.trim()) * 1000.0);
+                if (raMs > 0) { return Math.min(8_000L, Math.max(base, raMs)); }
+            } catch (NumberFormatException ignored) { }
+        }
+        return base + ThreadLocalRandom.current().nextLong(200L);
+    }
+
+    private Prefetched fetchBuffered(Uri upstream, boolean forceFresh) {
         for (int attempt = 0; attempt < MAX_ATTEMPTS && !closed; attempt++) {
             if (attempt > 0) {
-                try { Thread.sleep(attempt == 1 ? 350L : 900L); }
+                try { Thread.sleep(retryDelayMs(attempt, null)); }
                 catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); return null; }
             }
+            int readTimeout = ATTEMPT_READ_TIMEOUTS_MS[Math.min(attempt, ATTEMPT_READ_TIMEOUTS_MS.length - 1)];
             HttpURLConnection connection = null;
+            boolean keepSocket = false;
             try {
-                connection = openUpstream(upstream, "GET", "");
+                connection = openUpstream(upstream, "GET", "", readTimeout, forceFresh || attempt > 0);
                 int code = connection.getResponseCode();
                 if (code >= 300 && code < 400 && connection.getHeaderField("Location") != null) {
                     Uri destination = resolve(upstream, connection.getHeaderField("Location"));
+                    drainQuietly(connection);
+                    keepSocket = true;
                     return destination == null ? null : new Prefetched(302, "", null, destination);
                 }
-                if (isRetryableStatus(code)) { continue; }
-                if (code >= 400) { return new Prefetched(code, "", null, null); }
+                if (isRetryableStatus(code)) {
+                    String retryAfter = code == 429 ? connection.getHeaderField("Retry-After") : null;
+                    drainQuietly(connection);
+                    keepSocket = true;
+                    if (attempt + 1 < MAX_ATTEMPTS) {
+                        if (retryAfter != null) {
+                            try { Thread.sleep(retryDelayMs(attempt + 1, retryAfter)); }
+                            catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); return null; }
+                        }
+                        continue;
+                    }
+                    return new Prefetched(code, "", null, null);
+                }
+                if (code >= 400) {
+                    drainQuietly(connection);
+                    keepSocket = true;
+                    return new Prefetched(code, "", null, null);
+                }
                 long expected = connection.getContentLengthLong();
-                if (expected > MAX_PREFETCH_BYTES) { return null; }
+                if (expected > MAX_PREFETCH_BYTES) {
+                    return null;
+                }
                 String mime = cleanHeader(connection.getContentType());
+                if (mime.isEmpty()) { mime = "application/octet-stream"; }
                 int initialSize = expected > 0 ? (int) Math.min(expected, MAX_PREFETCH_BYTES) : 64 * 1024;
                 ByteArrayOutputStream data = new ByteArrayOutputStream(initialSize);
                 try (InputStream body = connection.getInputStream()) {
@@ -269,15 +419,77 @@ final class MediaTransport implements AutoCloseable {
                         data.write(buffer, 0, read);
                     }
                 }
-                if (expected >= 0 && data.size() != expected) { continue; }
+                if (expected >= 0 && data.size() != expected) {
+                    continue;
+                }
+                keepSocket = true;
                 return new Prefetched(code, mime, data.toByteArray(), null);
             } catch (IOException ignored) {
-                // Retry transient network or mid-segment drops.
+                // Retry transient network or mid-segment drops on a fresh socket.
             } finally {
-                if (connection != null) { connection.disconnect(); }
+                if (connection != null && !keepSocket) {
+                    connection.disconnect();
+                }
             }
         }
         return null;
+    }
+
+    private Prefetched awaitPrefetched(Uri upstream, CompletableFuture<Prefetched> future) throws InterruptedException {
+        try {
+            return future.get(HEDGE_WAIT_MS, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException slow) {
+            if (closed) { return null; }
+            CompletableFuture<Prefetched> hedge;
+            try {
+                hedge = CompletableFuture.supplyAsync(() -> fetchBuffered(upstream, true), prefetcher);
+            } catch (RuntimeException rejected) {
+                try { return future.get(70_000L, TimeUnit.MILLISECONDS); }
+                catch (ExecutionException | TimeoutException | RuntimeException ignored) { return null; }
+            }
+            try {
+                Object first = CompletableFuture.anyOf(future, hedge).get(70_000L, TimeUnit.MILLISECONDS);
+                if (first instanceof Prefetched p) {
+                    future.cancel(true);
+                    hedge.cancel(true);
+                    return p;
+                }
+                CompletableFuture<Prefetched> other = future.isDone() ? hedge : future;
+                Prefetched second = other.get(20_000L, TimeUnit.MILLISECONDS);
+                return second;
+            } catch (ExecutionException | TimeoutException | RuntimeException ignored) {
+                future.cancel(true);
+                hedge.cancel(true);
+                return null;
+            }
+        } catch (ExecutionException | RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    private boolean servePrefetched(OutputStream output, Uri upstream, Prefetched prefetched, boolean countSegment) throws IOException {
+        if (prefetched.redirect != null) {
+            headers(output, 302, "Location: " + localUrl(prefetched.redirect) + "\r\nContent-Length: 0\r\n");
+            output.flush();
+            return true;
+        }
+        if (prefetched.code >= 400) {
+            failure = "미디어 서버 응답 · HTTP " + prefetched.code;
+            if (BuildConfig.DEBUG) { Log.i(TAG, "media response " + upstream.getHost() + " HTTP " + prefetched.code); }
+            status(output, prefetched.code);
+            return true;
+        }
+        if (prefetched.body != null) {
+            String mime = (prefetched.contentType == null || prefetched.contentType.isEmpty())
+                    ? "application/octet-stream" : prefetched.contentType;
+            headers(output, prefetched.code, "Content-Type: " + mime
+                    + "\r\nContent-Length: " + prefetched.body.length + "\r\n");
+            output.write(prefetched.body);
+            output.flush();
+            if (countSegment) { completedSegments.incrementAndGet(); }
+            return true;
+        }
+        return false;
     }
 
     private void relay(OutputStream output, Uri upstream, String method, String range) throws IOException {
@@ -296,40 +508,46 @@ final class MediaTransport implements AutoCloseable {
         }
 
         if ("GET".equals(method) && (range.isEmpty() || "bytes=0-".equals(range))) {
-            Integer pos = segmentIndex.get(upstream);
-            if (pos != null) {
-                schedulePrefetch(pos + 1);
+            SegmentLoc loc = segmentLookup.get(upstream);
+            if (loc != null) {
                 CompletableFuture<Prefetched> future = prefetchCache.remove(upstream);
+                releaseCachedSize(upstream);
+                schedulePrefetch(loc.playlistId, loc.index + 1);
                 if (future != null) {
-                    Prefetched prefetched = null;
+                    Prefetched prefetched;
                     try {
-                        prefetched = future.get();
+                        prefetched = awaitPrefetched(upstream, future);
                     } catch (InterruptedException interrupted) {
                         Thread.currentThread().interrupt();
                         return;
-                    } catch (ExecutionException | RuntimeException ignored) {
-                        // Fall through to direct fetch.
                     }
-                    if (prefetched != null) {
-                        if (prefetched.redirect != null) {
-                            headers(output, 302, "Location: " + localUrl(prefetched.redirect) + "\r\nContent-Length: 0\r\n");
-                            output.flush();
-                            return;
-                        }
-                        if (prefetched.code >= 400) {
-                            failure = "미디어 서버 응답 · HTTP " + prefetched.code;
-                            if (BuildConfig.DEBUG) { Log.i(TAG, "media response " + upstream.getHost() + " HTTP " + prefetched.code); }
-                            status(output, prefetched.code);
-                            return;
-                        }
-                        if (prefetched.body != null) {
-                            headers(output, prefetched.code, "Content-Type: " + prefetched.contentType
-                                    + "\r\nContent-Length: " + prefetched.body.length + "\r\n");
-                            output.write(prefetched.body);
-                            output.flush();
-                            completedSegments.incrementAndGet();
-                            return;
-                        }
+                    if (prefetched != null && servePrefetched(output, upstream, prefetched, true)) {
+                        return;
+                    }
+                }
+                // Always buffer & verify HLS segments before writing headers to FFmpeg
+                Prefetched buffered = fetchBuffered(upstream, true);
+                if (buffered != null && servePrefetched(output, upstream, buffered, true)) {
+                    return;
+                }
+                if (!closed) {
+                    failure = "미디어 서버 연결 실패 · " + upstream.getHost();
+                    status(output, 502);
+                }
+                return;
+            } else {
+                CompletableFuture<Prefetched> future = prefetchCache.remove(upstream);
+                releaseCachedSize(upstream);
+                if (future != null) {
+                    Prefetched prefetched;
+                    try {
+                        prefetched = awaitPrefetched(upstream, future);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                    if (prefetched != null && servePrefetched(output, upstream, prefetched, false)) {
+                        return;
                     }
                 }
             }
@@ -339,31 +557,39 @@ final class MediaTransport implements AutoCloseable {
         int lastCode = 0;
         for (int attempt = 0; attempt < MAX_ATTEMPTS && !closed; attempt++) {
             if (attempt > 0) {
-                try { Thread.sleep(attempt == 1 ? 350L : 900L); }
+                try { Thread.sleep(retryDelayMs(attempt, null)); }
                 catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); return; }
             }
-            HttpURLConnection connection = openUpstream(upstream, method, range);
+            int readTimeout = ATTEMPT_READ_TIMEOUTS_MS[Math.min(attempt, ATTEMPT_READ_TIMEOUTS_MS.length - 1)];
+            HttpURLConnection connection = null;
+            boolean keepSocket = false;
             try {
-                int code;
-                try {
-                    code = connection.getResponseCode();
-                } catch (IOException error) {
-                    lastError = error;
-                    continue;
-                }
+                connection = openUpstream(upstream, method, range, readTimeout, attempt > 0);
+                int code = connection.getResponseCode();
 
                 if (code >= 300 && code < 400 && connection.getHeaderField("Location") != null) {
                     Uri destination = resolve(upstream, connection.getHeaderField("Location"));
+                    drainQuietly(connection);
+                    keepSocket = true;
                     if (destination == null) { status(output, 502); return; }
                     headers(output, 302, "Location: " + localUrl(destination) + "\r\nContent-Length: 0\r\n");
                     output.flush();
                     return;
                 }
                 if (isRetryableStatus(code) && attempt + 1 < MAX_ATTEMPTS) {
+                    String retryAfter = code == 429 ? connection.getHeaderField("Retry-After") : null;
                     lastCode = code;
+                    drainQuietly(connection);
+                    keepSocket = true;
+                    if (retryAfter != null) {
+                        try { Thread.sleep(retryDelayMs(attempt + 1, retryAfter)); }
+                        catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); return; }
+                    }
                     continue;
                 }
                 if (code >= 400) {
+                    drainQuietly(connection);
+                    keepSocket = true;
                     failure = "미디어 서버 응답 · HTTP " + code;
                     if (BuildConfig.DEBUG) { Log.i(TAG, "media response " + upstream.getHost() + " HTTP " + code); }
                     status(output, code);
@@ -371,56 +597,149 @@ final class MediaTransport implements AutoCloseable {
                 }
 
                 String mime = cleanHeader(connection.getContentType());
+                if (mime.isEmpty()) { mime = "application/octet-stream"; }
                 String type = MediaSource.kind(upstream, mime);
                 if ("HEAD".equals(method)) {
                     long length = connection.getContentLengthLong();
+                    drainQuietly(connection);
+                    keepSocket = true;
                     headers(output, code, "Content-Type: " + mime + "\r\n"
                             + (length < 0 ? "" : "Content-Length: " + length + "\r\n"));
                     output.flush();
                     return;
                 }
-                try (InputStream body = connection.getInputStream()) {
-                    if ("HLS".equals(type) || "DASH".equals(type)) {
-                        byte[] data = playlist(body, upstream, type);
-                        if (data == null) { status(output, 422); return; }
-                        headers(output, 200, "Content-Type: " + mime + "\r\nContent-Length: " + data.length + "\r\n");
-                        output.write(data);
-                    } else if (expectedKeyUris.contains(upstream)) {
-                        byte[] keyBuf = new byte[32];
-                        int total = 0;
+                if ("HLS".equals(type) || "DASH".equals(type)) {
+                    byte[] data;
+                    try (InputStream body = connection.getInputStream()) {
+                        data = playlist(body, upstream, type);
+                    }
+                    keepSocket = true;
+                    if (data == null) { status(output, 422); return; }
+                    headers(output, 200, "Content-Type: " + mime + "\r\nContent-Length: " + data.length + "\r\n");
+                    output.write(data);
+                    output.flush();
+                    return;
+                }
+                if (expectedKeyUris.contains(upstream)) {
+                    byte[] keyBuf = new byte[32];
+                    int total = 0;
+                    int extraByte;
+                    try (InputStream body = connection.getInputStream()) {
                         int r;
                         while (total < keyBuf.length && (r = body.read(keyBuf, total, keyBuf.length - total)) != -1) {
                             total += r;
                         }
-                        if (total != 16 || body.read() != -1) {
-                            failure = "스트림의 구간 암호화 키를 확보하지 못했습니다. 영상을 구간별로 재생한 뒤 다시 시도해 주세요.";
-                            status(output, 422);
+                        extraByte = body.read();
+                    }
+                    keepSocket = (extraByte == -1);
+                    if (total != 16 || extraByte != -1) {
+                        failure = "스트림의 구간 암호화 키를 확보하지 못했습니다. 영상을 구간별로 재생한 뒤 다시 시도해 주세요.";
+                        status(output, 422);
+                        return;
+                    }
+                    headers(output, 200, "Content-Type: application/octet-stream\r\nContent-Length: 16\r\n");
+                    output.write(keyBuf, 0, 16);
+                    output.flush();
+                    return;
+                }
+
+                long length = connection.getContentLengthLong();
+                String contentRange = cleanHeader(connection.getHeaderField("Content-Range"));
+                if (length >= 0 && length <= MAX_PREFETCH_BYTES) {
+                    ByteArrayOutputStream bufOut = new ByteArrayOutputStream((int) Math.max(4096, length));
+                    try (InputStream body = connection.getInputStream()) {
+                        byte[] buf = new byte[64 * 1024];
+                        for (int read; (read = body.read(buf)) != -1;) {
+                            if (closed) { return; }
+                            bufOut.write(buf, 0, read);
+                        }
+                    }
+                    if (bufOut.size() != length) {
+                        lastError = new IOException("Incomplete body");
+                        continue;
+                    }
+                    keepSocket = true;
+                    if (length > 0 && expectedBytes < 0 && range.isEmpty()) {
+                        expectedBytes = length;
+                    }
+                    byte[] bytes = bufOut.toByteArray();
+                    headers(output, code, "Content-Type: " + mime + "\r\n"
+                            + "Content-Length: " + bytes.length + "\r\n"
+                            + (contentRange.isEmpty() ? "" : "Content-Range: " + contentRange + "\r\n"));
+                    output.write(bytes);
+                    output.flush();
+                    transferredBytes.addAndGet(bytes.length);
+                    return;
+                }
+
+                // Large streamed file (e.g. progressive MP4): send headers once and resume via Range on drop
+                if (length > 0 && expectedBytes < 0 && range.isEmpty()) {
+                    expectedBytes = length;
+                }
+                String acceptRanges = cleanHeader(connection.getHeaderField("Accept-Ranges")).toLowerCase(Locale.ROOT);
+                boolean canResume = length > 0 && ("bytes".equals(acceptRanges) || code == 206);
+                long baseOffset = 0;
+                Matcher crm = CONTENT_RANGE_START.matcher(contentRange);
+                if (crm.find()) {
+                    baseOffset = parseLong(crm.group(1));
+                } else {
+                    Matcher rm = RANGE_START.matcher(range);
+                    if (rm.find()) { baseOffset = parseLong(rm.group(1)); }
+                }
+                headers(output, code, "Content-Type: " + mime + "\r\n"
+                        + (length < 0 ? "" : "Content-Length: " + length + "\r\n")
+                        + (contentRange.isEmpty() ? "" : "Content-Range: " + contentRange + "\r\n"));
+
+                long bytesSent = 0;
+                int resumes = 0;
+                HttpURLConnection activeConn = connection;
+                connection = null;
+                byte[] buffer = new byte[128 * 1024];
+                while (!closed) {
+                    boolean activeHealthy = false;
+                    try (InputStream body = activeConn.getInputStream()) {
+                        for (int read; (read = body.read(buffer)) != -1;) {
+                            if (closed) { break; }
+                            output.write(buffer, 0, read);
+                            bytesSent += read;
+                            transferredBytes.addAndGet(read);
+                        }
+                        if (closed || length < 0 || bytesSent >= length) {
+                            activeHealthy = !closed;
+                            output.flush();
                             return;
                         }
-                        headers(output, 200, "Content-Type: application/octet-stream\r\nContent-Length: 16\r\n");
-                        output.write(keyBuf, 0, 16);
-                    } else {
-                        long length = connection.getContentLengthLong();
-                        boolean isSegment = segmentIndex.containsKey(upstream);
-                        if (!isSegment && length > 0 && expectedBytes < 0 && range.isEmpty()) {
-                            expectedBytes = length;
+                    } catch (IOException streamDrop) {
+                        // Upstream read failed or local client closed
+                    } finally {
+                        if (!activeHealthy) { activeConn.disconnect(); }
+                    }
+                    if (!canResume || resumes >= 4 || closed) {
+                        output.flush();
+                        return;
+                    }
+                    resumes++;
+                    try { Thread.sleep(retryDelayMs(resumes, null)); }
+                    catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); return; }
+                    String resumeRange = "bytes=" + (baseOffset + bytesSent) + "-" + (baseOffset + length - 1);
+                    try {
+                        activeConn = openUpstream(upstream, "GET", resumeRange, 25_000, true);
+                        if (activeConn.getResponseCode() != 206) {
+                            activeConn.disconnect();
+                            return;
                         }
-                        String contentRange = cleanHeader(connection.getHeaderField("Content-Range"));
-                        headers(output, code, "Content-Type: " + mime + "\r\n"
-                                + (length < 0 ? "" : "Content-Length: " + length + "\r\n")
-                                + (contentRange.isEmpty() ? "" : "Content-Range: " + contentRange + "\r\n"));
-                        byte[] buffer = new byte[128 * 1024];
-                        for (int read; (read = body.read(buffer)) != -1;) {
-                            output.write(buffer, 0, read);
-                            if (!isSegment) { transferredBytes.addAndGet(read); }
-                        }
-                        if (isSegment) { completedSegments.incrementAndGet(); }
+                    } catch (IOException resumeFail) {
+                        if (activeConn != null) { activeConn.disconnect(); }
+                        return;
                     }
                 }
-                output.flush();
                 return;
+            } catch (IOException error) {
+                lastError = error;
             } finally {
-                connection.disconnect();
+                if (connection != null && !keepSocket) {
+                    connection.disconnect();
+                }
             }
         }
 
@@ -436,7 +755,9 @@ final class MediaTransport implements AutoCloseable {
     }
 
     private static boolean isRetryableStatus(int code) {
-        return code == 429 || code == 500 || code == 502 || code == 503 || code == 504;
+        return code == 408 || code == 429
+                || code == 500 || code == 502 || code == 503 || code == 504
+                || (code >= 520 && code <= 526);
     }
 
     private byte[] playlist(InputStream input, Uri upstream, String kind) throws IOException {
@@ -473,6 +794,7 @@ final class MediaTransport implements AutoCloseable {
             }
             boolean allowKeyFallback = distinctKeyUris.size() <= 1;
             List<Uri> segments = isMaster ? null : new ArrayList<>();
+            List<Uri> mapUris = isMaster ? null : new ArrayList<>();
             StringBuilder updated = new StringBuilder(original.length());
             for (String line : lines) {
                 if (line.startsWith("#EXT-X-KEY:")) {
@@ -483,27 +805,50 @@ final class MediaTransport implements AutoCloseable {
                     }
                     updated.append(rewriteHlsKey(line, upstream, allowKeyFallback));
                 } else if (line.startsWith("#")) {
+                    if (mapUris != null && line.startsWith("#EXT-X-MAP:")) {
+                        Matcher mm = HLS_URI.matcher(line);
+                        if (mm.find()) {
+                            Uri mu = resolve(upstream, mm.group(2).trim());
+                            if (mu != null) { mapUris.add(mu); }
+                        }
+                    }
                     updated.append(rewriteReferences(line, HLS_URI, upstream, false, true));
                 } else if (!line.trim().isEmpty()) {
                     Uri resolved = resolve(upstream, line.trim());
-                    if (segments != null && resolved != null) { segments.add(resolved); }
-                    updated.append(resolved == null ? line : localUrl(resolved));
+                    if (segments != null && resolved != null) {
+                        segments.add(resolved);
+                        updated.append(localSegmentUrl(resolved));
+                    } else {
+                        updated.append(resolved == null ? line : localUrl(resolved));
+                    }
                 } else {
                     updated.append(line);
                 }
                 updated.append('\n');
             }
+            if (mapUris != null) {
+                for (Uri mu : mapUris) {
+                    prefetchCache.computeIfAbsent(mu, uri -> {
+                        if (closed) { return CompletableFuture.completedFuture(null); }
+                        try {
+                            return CompletableFuture.supplyAsync(() -> fetchBufferedCached(0, uri), prefetcher);
+                        } catch (RuntimeException rejected) {
+                            return CompletableFuture.completedFuture(null);
+                        }
+                    });
+                }
+            }
             if (segments != null && !segments.isEmpty()) {
                 double parsedDuration = MediaCatalog.parseMediaDuration(original);
-                if (parsedDuration > 0) { playlistDurationSec = parsedDuration; }
-                totalSegments = segments.size();
-                Map<Uri, Integer> indexMap = new HashMap<>(segments.size() * 2);
+                if (parsedDuration > playlistDurationSec) { playlistDurationSec = parsedDuration; }
+                int pid = playlistCounter.incrementAndGet();
+                playlistSegments.put(pid, segments);
+                playlistCursors.put(pid, new AtomicInteger(0));
+                totalSegments.addAndGet(segments.size());
                 for (int i = 0; i < segments.size(); i++) {
-                    indexMap.putIfAbsent(segments.get(i), i);
+                    segmentLookup.putIfAbsent(segments.get(i), new SegmentLoc(pid, i));
                 }
-                segmentOrder = segments;
-                segmentIndex = indexMap;
-                schedulePrefetch(0);
+                schedulePrefetch(pid, 0);
             }
             return updated.toString().getBytes(StandardCharsets.UTF_8);
         }
@@ -514,36 +859,26 @@ final class MediaTransport implements AutoCloseable {
         return rewriteReferences(original, DASH_URI, upstream, true, false).getBytes(StandardCharsets.UTF_8);
     }
 
-    private static String[] narrowMasterPlaylist(String[] lines, Uri upstream, String preferredVariant) {
-        if (preferredVariant != null && !preferredVariant.isEmpty()) {
-            List<String> out = new ArrayList<>();
-            boolean matched = false;
-            for (int i = 0; i < lines.length; i++) {
-                String line = lines[i];
-                if (line.startsWith("#EXT-X-STREAM-INF:")) {
-                    int next = i + 1;
-                    while (next < lines.length && lines[next].trim().isEmpty()) { next++; }
-                    if (next < lines.length && !lines[next].startsWith("#")) {
-                        Uri resolved = resolve(upstream, lines[next].trim());
-                        if (resolved != null && preferredVariant.equals(resolved.toString())) {
-                            out.add(line);
-                            out.add(lines[next]);
-                            matched = true;
-                        }
-                        i = next;
-                        continue;
-                    }
-                }
-                out.add(line);
+    private static Map<String, String> parseHlsAttrs(String line) {
+        Map<String, String> attrs = new HashMap<>();
+        int colon = line.indexOf(':');
+        if (colon < 0) { return attrs; }
+        Matcher m = HLS_ATTR.matcher(line.substring(colon + 1));
+        while (m.find()) {
+            String val = m.group(2);
+            if (val.length() >= 2 && val.startsWith("\"") && val.endsWith("\"")) {
+                val = val.substring(1, val.length() - 1);
             }
-            if (matched) { return out.toArray(new String[0]); }
+            attrs.put(m.group(1).toUpperCase(Locale.ROOT), val);
         }
-        return selectBestVariantIfSimpleMaster(lines);
+        return attrs;
     }
 
-    private static String[] selectBestVariantIfSimpleMaster(String[] lines) {
-        boolean hasMediaTag = false;
-        List<String> headers = new ArrayList<>();
+    private static String[] narrowMasterPlaylist(String[] lines, Uri upstream, String preferredVariant) {
+        int chosenIdx = -1;
+        String chosenInf = null;
+        String chosenUri = null;
+        int bestIdx = -1;
         String bestInf = null;
         String bestUri = null;
         long bestBandwidth = -1;
@@ -551,37 +886,71 @@ final class MediaTransport implements AutoCloseable {
 
         for (int i = 0; i < lines.length; i++) {
             String line = lines[i];
-            if (line.startsWith("#EXT-X-MEDIA:")) {
-                hasMediaTag = true;
-                break;
-            }
             if (line.startsWith("#EXT-X-STREAM-INF:")) {
                 int next = i + 1;
                 while (next < lines.length && lines[next].trim().isEmpty()) { next++; }
                 if (next < lines.length && !lines[next].startsWith("#")) {
                     variantCount++;
+                    Uri resolved = resolve(upstream, lines[next].trim());
+                    if (preferredVariant != null && !preferredVariant.isEmpty()
+                            && resolved != null && preferredVariant.equals(resolved.toString())) {
+                        chosenIdx = i;
+                        chosenInf = line;
+                        chosenUri = lines[next];
+                    }
                     Matcher bw = HLS_BANDWIDTH.matcher(line);
                     long bandwidth = bw.find() ? parseLong(bw.group(1)) : 0;
                     if (bandwidth >= bestBandwidth) {
                         bestBandwidth = bandwidth;
+                        bestIdx = i;
                         bestInf = line;
                         bestUri = lines[next];
                     }
                     i = next;
                 }
-            } else if (variantCount == 0 && !line.trim().isEmpty()) {
-                headers.add(line);
             }
         }
 
-        if (hasMediaTag || variantCount < 2 || bestInf == null || bestUri == null) {
-            return lines;
+        if (variantCount == 0) { return lines; }
+        if (chosenIdx < 0) {
+            if (variantCount < 2 || bestInf == null || bestUri == null) { return lines; }
+            chosenIdx = bestIdx;
+            chosenInf = bestInf;
+            chosenUri = bestUri;
         }
-        List<String> narrowed = new ArrayList<>(headers.size() + 2);
-        narrowed.addAll(headers);
-        narrowed.add(bestInf);
-        narrowed.add(bestUri);
-        return narrowed.toArray(new String[0]);
+
+        Map<String, String> chosenAttrs = parseHlsAttrs(chosenInf);
+        String wantAudio = chosenAttrs.getOrDefault("AUDIO", "");
+        String wantVideo = chosenAttrs.getOrDefault("VIDEO", "");
+        String wantSubs = chosenAttrs.getOrDefault("SUBTITLES", "");
+
+        List<String> out = new ArrayList<>();
+        for (int i = 0; i < lines.length; i++) {
+            String line = lines[i];
+            if (line.startsWith("#EXT-X-STREAM-INF:")) {
+                int next = i + 1;
+                while (next < lines.length && lines[next].trim().isEmpty()) { next++; }
+                if (next < lines.length && !lines[next].startsWith("#")) {
+                    if (i == chosenIdx) {
+                        out.add(chosenInf);
+                        out.add(chosenUri);
+                    }
+                    i = next;
+                    continue;
+                }
+            } else if (line.startsWith("#EXT-X-MEDIA:")) {
+                Map<String, String> ma = parseHlsAttrs(line);
+                String mtype = ma.getOrDefault("TYPE", "").toUpperCase(Locale.ROOT);
+                String gid = ma.getOrDefault("GROUP-ID", "");
+                if ("AUDIO".equals(mtype) && !wantAudio.isEmpty() && !wantAudio.equals(gid)) { continue; }
+                if ("VIDEO".equals(mtype) && !wantVideo.isEmpty() && !wantVideo.equals(gid)) { continue; }
+                if ("SUBTITLES".equals(mtype) && !wantSubs.isEmpty() && !wantSubs.equals(gid)) { continue; }
+                out.add(line);
+                continue;
+            }
+            out.add(line);
+        }
+        return out.toArray(new String[0]);
     }
 
     private static long parseLong(String value) {
@@ -670,6 +1039,8 @@ final class MediaTransport implements AutoCloseable {
             future.cancel(true);
         }
         prefetchCache.clear();
+        prefetchSizes.clear();
+        cachedBytes.set(0);
         prefetcher.shutdownNow();
         try { server.close(); } catch (IOException ignored) { }
         for (Socket client : clients) {

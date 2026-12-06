@@ -27,15 +27,22 @@ final class MediaCapture {
     private static final int MAX_PLAYLISTS = 40;
     private static final int MAX_KEYS = 200;
     private static final Pattern KEY_URI_PATTERN = Pattern.compile("\\bURI=\"([^\"]+)\"");
+    private static final Pattern KEY_IV_PATTERN = Pattern.compile("\\bIV=([^,\\s]+)", Pattern.CASE_INSENSITIVE);
     private static final Pattern EXTINF_PATTERN = Pattern.compile("^#EXTINF:([0-9.]+)", Pattern.CASE_INSENSITIVE);
+    private static final Set<String> VOLATILE_KEY_PARAMS = Set.of(
+            "t", "e", "tok", "exp", "token", "expires", "sig", "signature", "ts", "expires_at");
 
     static final class KeyPoint {
         final String uri;
         final double seekSec;
+        final double spanSec;
+        final String iv;
 
-        KeyPoint(String uri, double seekSec) {
+        KeyPoint(String uri, double seekSec, double spanSec, String iv) {
             this.uri = uri;
             this.seekSec = seekSec;
+            this.spanSec = spanSec;
+            this.iv = iv == null ? "" : iv;
         }
     }
 
@@ -314,6 +321,7 @@ final class MediaCapture {
     static final class Snapshot {
         private final Map<String, Playlist> playlists;
         private final Map<String, byte[]> keysByUri;
+        private final Map<String, byte[]> keysByCanonical;
         private final Map<String, byte[]> keysByIv;
         private final Map<String, byte[]> keysByPath;
         private final byte[] fallbackKey;
@@ -322,6 +330,12 @@ final class MediaCapture {
                  Map<String, byte[]> keysByIv, Map<String, byte[]> keysByPath, byte[] fallbackKey) {
             this.playlists = playlists;
             this.keysByUri = keysByUri;
+            this.keysByCanonical = new HashMap<>();
+            for (Map.Entry<String, byte[]> e : keysByUri.entrySet()) {
+                Uri parsed = MediaSource.httpUri(e.getKey());
+                String canon = canonicalKeyUri(parsed);
+                if (!canon.isEmpty()) { this.keysByCanonical.put(canon, e.getValue()); }
+            }
             this.keysByIv = keysByIv;
             this.keysByPath = keysByPath;
             this.fallbackKey = fallbackKey;
@@ -340,6 +354,13 @@ final class MediaCapture {
             if (!normalizedIv.isEmpty()) {
                 byte[] byIv = keysByIv.get(normalizedIv);
                 if (byIv != null) { return byIv; }
+            }
+            if (keyUri != null) {
+                String canon = canonicalKeyUri(keyUri);
+                if (!canon.isEmpty()) {
+                    byte[] byCanon = keysByCanonical.get(canon);
+                    if (byCanon != null) { return byCanon; }
+                }
             }
             if (!allowFallback) { return null; }
             if (keyUri != null) {
@@ -472,8 +493,24 @@ final class MediaCapture {
         }
     }
 
-    synchronized boolean hasExactKey(String uri) {
-        return uri != null && keysByUri.containsKey(uri);
+    synchronized boolean hasExactKey(KeyPoint kp) {
+        if (kp == null) { return false; }
+        if (kp.uri != null && keysByUri.containsKey(kp.uri)) { return true; }
+        return kp.iv != null && !kp.iv.isEmpty() && keysByIv.containsKey(kp.iv);
+    }
+
+    synchronized boolean isDirectOnlyKeys(List<KeyPoint> schedule) {
+        boolean anyDirect = false;
+        boolean anyClient = false;
+        for (KeyPoint kp : schedule) {
+            Uri ku = MediaSource.httpUri(kp.uri);
+            if (ku != null) {
+                String path = originAndPath(ku);
+                if (directHttpKeyPaths.contains(path)) { anyDirect = true; }
+                if (clientDecryptedKeyPaths.contains(path)) { anyClient = true; }
+            }
+        }
+        return anyDirect && !anyClient;
     }
 
     synchronized List<KeyPoint> missingRotatingKeys(Uri targetUri, String selectedVariant) {
@@ -489,24 +526,14 @@ final class MediaCapture {
 
         List<KeyPoint> schedule = extractHlsKeySchedule(playlistUri, captured.body());
         if (schedule.size() <= 1) { return List.of(); }
+        if (isDirectOnlyKeys(schedule)) { return List.of(); }
 
-        boolean anyDirectHttp = false;
-        boolean anyClientDecrypted = false;
         List<KeyPoint> missing = new ArrayList<>();
         for (KeyPoint kp : schedule) {
-            Uri ku = MediaSource.httpUri(kp.uri);
-            if (ku != null) {
-                String path = originAndPath(ku);
-                if (directHttpKeyPaths.contains(path)) { anyDirectHttp = true; }
-                if (clientDecryptedKeyPaths.contains(path)) { anyClientDecrypted = true; }
-            }
-            if (!keysByUri.containsKey(kp.uri)) {
+            if (!hasExactKey(kp)) {
                 missing.add(kp);
             }
         }
-        if (missing.isEmpty()) { return List.of(); }
-        if (anyDirectHttp && !anyClientDecrypted) { return List.of(); }
-        if (!anyClientDecrypted) { return List.of(); }
         return missing;
     }
 
@@ -528,22 +555,32 @@ final class MediaCapture {
 
     static List<KeyPoint> extractHlsKeySchedule(Uri playlistUri, String body) {
         if (playlistUri == null || body == null || !body.contains("#EXT-X-KEY:")) { return List.of(); }
-        Map<String, Double> seen = new LinkedHashMap<>();
+        List<String> uris = new ArrayList<>();
+        List<Double> starts = new ArrayList<>();
+        List<Double> seeks = new ArrayList<>();
+        List<String> ivs = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
         double elapsed = 0.0;
         String pendingUri = null;
+        String pendingIv = "";
         for (String rawLine : body.split("\\R")) {
             String line = rawLine.trim();
             if (line.startsWith("#EXT-X-KEY:")) {
                 String upper = line.toUpperCase(Locale.ROOT);
                 if (upper.contains("METHOD=NONE")) {
                     pendingUri = null;
+                    pendingIv = "";
                     continue;
                 }
                 Matcher m = KEY_URI_PATTERN.matcher(line);
                 if (m.find()) {
                     try {
                         Uri resolved = MediaSource.httpUri(URI.create(playlistUri.toString()).resolve(m.group(1).trim()).toString());
-                        if (resolved != null) { pendingUri = resolved.toString(); }
+                        if (resolved != null) {
+                            pendingUri = resolved.toString();
+                            Matcher ivm = KEY_IV_PATTERN.matcher(line);
+                            pendingIv = ivm.find() ? normalizeIv(ivm.group(1)) : "";
+                        }
                     } catch (IllegalArgumentException ignored) { }
                 }
             } else if (line.startsWith("#EXTINF:")) {
@@ -553,17 +590,23 @@ final class MediaCapture {
                     try { dur = Double.parseDouble(dm.group(1)); } catch (NumberFormatException ignored) { }
                 }
                 if (pendingUri != null) {
-                    if (!seen.containsKey(pendingUri)) {
-                        seen.put(pendingUri, elapsed + Math.min(0.5, dur * 0.25));
+                    if (seen.add(pendingUri)) {
+                        uris.add(pendingUri);
+                        starts.add(elapsed);
+                        seeks.add(elapsed + Math.min(0.5, dur * 0.25));
+                        ivs.add(pendingIv);
                     }
                     pendingUri = null;
+                    pendingIv = "";
                 }
                 elapsed += dur;
             }
         }
-        List<KeyPoint> out = new ArrayList<>(seen.size());
-        for (Map.Entry<String, Double> entry : seen.entrySet()) {
-            out.add(new KeyPoint(entry.getKey(), entry.getValue()));
+        List<KeyPoint> out = new ArrayList<>(uris.size());
+        for (int i = 0; i < uris.size(); i++) {
+            double nextStart = (i + 1 < starts.size()) ? starts.get(i + 1) : elapsed;
+            double span = Math.max(0.0, nextStart - starts.get(i));
+            out.add(new KeyPoint(uris.get(i), seeks.get(i), span, ivs.get(i)));
         }
         return out;
     }
@@ -598,5 +641,19 @@ final class MediaCapture {
         return uri.getScheme().toLowerCase(Locale.ROOT) + "://"
                 + uri.getEncodedAuthority().toLowerCase(Locale.ROOT)
                 + (path == null || path.isEmpty() ? "/" : path);
+    }
+
+    private static String canonicalKeyUri(Uri uri) {
+        if (uri == null || uri.getEncodedQuery() == null || uri.getEncodedQuery().isEmpty()) { return ""; }
+        List<String> kept = new ArrayList<>();
+        for (String pair : uri.getEncodedQuery().split("&")) {
+            if (pair.isEmpty()) { continue; }
+            int eq = pair.indexOf('=');
+            String name = (eq >= 0 ? pair.substring(0, eq) : pair).toLowerCase(Locale.ROOT);
+            if (!VOLATILE_KEY_PARAMS.contains(name)) { kept.add(pair); }
+        }
+        if (kept.isEmpty()) { return ""; }
+        kept.sort(String::compareTo);
+        return originAndPath(uri) + "?" + String.join("&", kept);
     }
 }
